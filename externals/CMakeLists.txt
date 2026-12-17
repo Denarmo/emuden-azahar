@@ -26,15 +26,15 @@ if (USE_SYSTEM_BOOST)
     set(Boost_NO_SYSTEM_PATHS OFF CACHE BOOL "" FORCE)
 else()
     message(STATUS "Including vendored Boost library")
-    set(BOOST_ROOT "${CMAKE_SOURCE_DIR}/externals/boost" CACHE STRING "")
-    set(Boost_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/externals/boost" CACHE STRING "")
+    set(BOOST_ROOT "${PROJECT_SOURCE_DIR}/externals/boost" CACHE STRING "")
+    set(Boost_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/externals/boost" CACHE STRING "")
     set(Boost_NO_SYSTEM_PATHS ON CACHE BOOL "")
     add_library(boost INTERFACE)
     target_include_directories(boost INTERFACE ${Boost_INCLUDE_DIR})
     target_disable_warnings(boost)
 
     # Boost::serialization
-    file(GLOB boost_serialization_SRC "${CMAKE_SOURCE_DIR}/externals/boost/libs/serialization/src/*.cpp")
+    file(GLOB boost_serialization_SRC "${PROJECT_SOURCE_DIR}/externals/boost/libs/serialization/src/*.cpp")
     add_library(boost_serialization STATIC ${boost_serialization_SRC})
     target_link_libraries(boost_serialization PUBLIC boost)
 
@@ -42,8 +42,8 @@ else()
     add_library(
         boost_iostreams
         STATIC
-        ${CMAKE_SOURCE_DIR}/externals/boost/libs/iostreams/src/file_descriptor.cpp
-        ${CMAKE_SOURCE_DIR}/externals/boost/libs/iostreams/src/mapped_file.cpp
+        ${PROJECT_SOURCE_DIR}/externals/boost/libs/iostreams/src/file_descriptor.cpp
+        ${PROJECT_SOURCE_DIR}/externals/boost/libs/iostreams/src/mapped_file.cpp
     )
     target_link_libraries(boost_iostreams PUBLIC boost)
     # Add additional boost libs here; remember to ALIAS them in the root CMakeLists!
@@ -65,7 +65,9 @@ endif()
 
 # Crypto++
 if(USE_SYSTEM_CRYPTOPP)
-    find_package(cryptopp REQUIRED)
+    if(NOT TARGET cryptopp::cryptopp)
+        find_package(cryptopp REQUIRED)
+    endif()
     add_library(cryptopp INTERFACE)
     target_link_libraries(cryptopp INTERFACE cryptopp::cryptopp)
 else()
@@ -234,8 +236,8 @@ else()
     add_subdirectory(zstd/build/cmake EXCLUDE_FROM_ALL)
 
     target_include_directories(libzstd_static INTERFACE
-        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/externals/zstd/lib>
-        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/externals/zstd/lib/common>
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/externals/zstd/lib>
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/externals/zstd/lib/common>
     )
 
     add_library(zstd_seekable STATIC
@@ -443,7 +445,7 @@ if (ENABLE_VULKAN)
             set(SPIRV-Headers_SOURCE_DIR "${SPIRV-Headers_SOURCE_DIR}/../") # Not sure why this is necessary
         endif()
     else()
-        set(SPIRV-Headers_SOURCE_DIR "${CMAKE_SOURCE_DIR}/externals/spirv-headers")
+        set(SPIRV-Headers_SOURCE_DIR "${PROJECT_SOURCE_DIR}/externals/spirv-headers")
         add_subdirectory(spirv-headers EXCLUDE_FROM_ALL)
     endif()
 

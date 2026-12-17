@@ -15,6 +15,9 @@
 #include "video_core/renderer_opengl/gl_vars.h"
 #endif
 #include "libretro.h"
+#ifdef DENPOCKET_EMBEDDED
+#include "denpocket_azahar_api.h"
+#endif
 
 #include "audio_core/libretro_input.h"
 #include "audio_core/libretro_sink.h"

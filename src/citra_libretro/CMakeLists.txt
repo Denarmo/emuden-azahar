@@ -1,4 +1,6 @@
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin/$<CONFIG>)
+if(NOT DENPOCKET_EMBEDDED)
+    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/bin/$<CONFIG>)
+endif()
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${PROJECT_SOURCE_DIR}/CMakeModules)
 
 # Object library for libretro code (can be linked into both shared lib and tests)
@@ -15,7 +17,7 @@ add_library(citra_libretro_common OBJECT
         core_settings.cpp
         core_settings.h)
 
-target_compile_definitions(citra_libretro_common PRIVATE HAVE_LIBRETRO)
+target_compile_definitions(citra_libretro_common PRIVATE HAVE_LIBRETRO $<$<BOOL:${DENPOCKET_EMBEDDED}>:DENPOCKET_EMBEDDED>)
 target_link_libraries(citra_libretro_common PRIVATE citra_common citra_core video_core libretro tsl::robin_map)
 if(ENABLE_OPENGL)
     target_link_libraries(citra_libretro_common PRIVATE glad)
@@ -24,12 +26,20 @@ if(ENABLE_VULKAN)
     target_link_libraries(citra_libretro_common PRIVATE sirit vulkan-headers vma)
 endif()
 
-add_library(citra_libretro SHARED
-        citra_libretro.cpp
-        citra_libretro.h
-        $<TARGET_OBJECTS:citra_libretro_common>)
-
-set_target_properties(citra_libretro PROPERTIES OUTPUT_NAME "azahar_libretro")
+if(DENPOCKET_EMBEDDED)
+    add_library(citra_libretro STATIC
+            citra_libretro.cpp
+            citra_libretro.h
+            denpocket_azahar_api.h
+            $<TARGET_OBJECTS:citra_libretro_common>)
+else()
+    add_library(citra_libretro SHARED
+            citra_libretro.cpp
+            citra_libretro.h
+            denpocket_azahar_api.h
+            $<TARGET_OBJECTS:citra_libretro_common>)
+    set_target_properties(citra_libretro PROPERTIES OUTPUT_NAME "azahar_libretro")
+endif()
 
 create_target_directory_groups(citra_libretro)
 
@@ -62,8 +72,10 @@ if(DEFINED LIBRETRO_STATIC)
   target_link_libraries(citra_libretro PRIVATE -static-libstdc++)
 endif()
 
-set_target_properties(citra_libretro PROPERTIES PREFIX "")
-target_compile_definitions(citra_libretro PRIVATE HAVE_LIBRETRO)
+if(NOT DENPOCKET_EMBEDDED)
+    set_target_properties(citra_libretro PROPERTIES PREFIX "")
+endif()
+target_compile_definitions(citra_libretro PRIVATE HAVE_LIBRETRO $<$<BOOL:${DENPOCKET_EMBEDDED}>:DENPOCKET_EMBEDDED>)
 
 if(ANDROID)
   target_compile_definitions(citra_common PRIVATE HAVE_LIBRETRO_VFS)

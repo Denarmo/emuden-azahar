@@ -48,6 +48,9 @@ public:
     /// Flags that the framebuffer should be cleared.
     bool NeedsClearing() const override;
 
+    /// Synchronizes multi-screen video views with the frontend when active.
+    void SyncVideoViews(bool force = false);
+
     /// Creates state for a currently running OpenGL context.
     void CreateContext();
 
@@ -79,4 +82,10 @@ private:
     std::unique_ptr<LibRetro::Input::MouseTracker> tracker = nullptr;
 
     bool enableEmulatedPointer = false;
+
+    bool last_views_active = false;
+    int last_views_w = 0;
+    int last_views_h = 0;
+    unsigned last_top_x = 0, last_top_y = 0, last_top_w = 0, last_top_h = 0;
+    unsigned last_bot_x = 0, last_bot_y = 0, last_bot_w = 0, last_bot_h = 0;
 };

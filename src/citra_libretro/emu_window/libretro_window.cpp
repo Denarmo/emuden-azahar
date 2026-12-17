@@ -69,6 +69,7 @@ void EmuWindow_LibRetro::SwapBuffers() {
     if (suppressPresentation)
         return;
     submittedFrame = true;
+    SyncVideoViews(false);
 
     switch (Settings::values.graphics_api.GetValue()) {
     case Settings::GraphicsAPI::OpenGL: {
@@ -315,8 +316,68 @@ void EmuWindow_LibRetro::UpdateLayout() {
     height = baseY;
 
     UpdateCurrentFramebufferLayout(baseX, baseY);
+    SyncVideoViews(true);
 
     doCleanFrame = true;
+}
+
+void EmuWindow_LibRetro::SyncVideoViews(bool force) {
+    const unsigned status = LibRetro::GetVideoViewsStatus();
+    const auto& layout = GetFramebufferLayout();
+    const bool wants_views = (status & RETRO_VIDEO_VIEWS_STATUS_PRESENTS) != 0 &&
+                             layout.top_screen_enabled && layout.bottom_screen_enabled &&
+                             layout.top_screen.GetWidth() > 0 && layout.top_screen.GetHeight() > 0 &&
+                             layout.bottom_screen.GetWidth() > 0 && layout.bottom_screen.GetHeight() > 0;
+    if (wants_views) {
+        const unsigned tx = layout.top_screen.left;
+        const unsigned ty = layout.top_screen.top;
+        const unsigned tw = layout.top_screen.GetWidth();
+        const unsigned th = layout.top_screen.GetHeight();
+        const unsigned bx = layout.bottom_screen.left;
+        const unsigned by = layout.bottom_screen.top;
+        const unsigned bw = layout.bottom_screen.GetWidth();
+        const unsigned bh = layout.bottom_screen.GetHeight();
+        const bool same = !force && last_views_active && last_views_w == width && last_views_h == height &&
+                          last_top_x == tx && last_top_y == ty && last_top_w == tw && last_top_h == th &&
+                          last_bot_x == bx && last_bot_y == by && last_bot_w == bw && last_bot_h == bh;
+        if (!same) {
+            struct retro_video_view view_list[2]{};
+            view_list[0].x = tx;
+            view_list[0].y = ty;
+            view_list[0].width = tw;
+            view_list[0].height = th;
+            view_list[0].screen = 0;
+            view_list[0].eye = RETRO_VIDEO_VIEW_EYE_NONE;
+            view_list[0].aspect_ratio = 400.0f / 240.0f;
+
+            view_list[1].x = bx;
+            view_list[1].y = by;
+            view_list[1].width = bw;
+            view_list[1].height = bh;
+            view_list[1].screen = 1;
+            view_list[1].eye = RETRO_VIDEO_VIEW_EYE_NONE;
+            view_list[1].aspect_ratio = 320.0f / 240.0f;
+
+            struct retro_video_views views{view_list, 2, 0};
+            if (LibRetro::SetVideoViews(&views)) {
+                last_views_active = true;
+                last_views_w = width;
+                last_views_h = height;
+                last_top_x = tx;
+                last_top_y = ty;
+                last_top_w = tw;
+                last_top_h = th;
+                last_bot_x = bx;
+                last_bot_y = by;
+                last_bot_w = bw;
+                last_bot_h = bh;
+            }
+        }
+    } else if (last_views_active) {
+        struct retro_video_views empty{nullptr, 0, 0};
+        LibRetro::SetVideoViews(&empty);
+        last_views_active = false;
+    }
 }
 
 bool EmuWindow_LibRetro::NeedsClearing() const {

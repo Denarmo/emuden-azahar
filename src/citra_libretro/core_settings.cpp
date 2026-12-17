@@ -360,7 +360,7 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
             { config::disabled, "Disabled" },
             { nullptr, nullptr }
         },
-        config::enabled
+        config::disabled
     },
     {
         config::graphics::use_disk_shader_cache,
@@ -949,7 +949,7 @@ static Settings::TextureFilter GetTextureFilter(const std::string& name) {
         return Settings::TextureFilter::Bicubic;
     if (name == "ScaleForce")
         return Settings::TextureFilter::ScaleForce;
-    if (name == "xBRZ freescale")
+    if (name == "xBRZ" || name == "xBRZ freescale")
         return Settings::TextureFilter::xBRZ;
     if (name == "MMPX")
         return Settings::TextureFilter::MMPX;
@@ -997,14 +997,22 @@ static void ParseGraphicsOptions(void) {
 #endif
 
     Settings::values.shaders_accurate_mul =
-        LibRetro::FetchVariable(config::graphics::shaders_accurate_mul, config::enabled) ==
+        LibRetro::FetchVariable(config::graphics::shaders_accurate_mul, config::disabled) ==
         config::enabled;
+
+    Settings::values.spirv_shader_gen = true;
+    Settings::values.disable_spirv_optimizer = true;
+    Settings::values.async_shader_compilation = true;
 
     Settings::values.use_disk_shader_cache =
         LibRetro::FetchVariable(config::graphics::use_disk_shader_cache, config::enabled) ==
         config::enabled;
 
-    auto resolution = LibRetro::FetchVariable(config::graphics::resolution_factor, "1");
+#ifdef ANDROID
+    auto resolution = LibRetro::FetchVariable(config::graphics::resolution_factor, "2");
+#else
+    auto resolution = LibRetro::FetchVariable(config::graphics::resolution_factor, "3");
+#endif
     Settings::values.resolution_factor = std::stoi(resolution);
 
     Settings::values.texture_filter =
@@ -1063,6 +1071,8 @@ static void ParseLayoutOptions(void) {
         (Settings::values.render_3d.GetValue() == Settings::StereoRenderOption::Off)
             ? Settings::StereoWhichDisplay::None
             : Settings::StereoWhichDisplay::Both;
+    Settings::values.disable_right_eye_render =
+        (Settings::values.render_3d.GetValue() == Settings::StereoRenderOption::Off);
 
     Settings::values.swap_screen =
         LibRetro::FetchVariable(config::layout::swap_screen, "Top") == "Bottom";

@@ -11,6 +11,9 @@
 #include "core_settings.h"
 #include "emu_window/libretro_window.h"
 #include "environment.h"
+#ifdef DENPOCKET_EMBEDDED
+#include "denpocket_azahar_api.h"
+#endif
 
 #ifdef HAVE_LIBRETRO_VFS
 #include "streams/file_stream.h"
@@ -240,7 +243,9 @@ void OnConfigureEnvironment() {
     SetVFSCallback(&vfs_iface_info);
 #endif
 
+#ifndef DENPOCKET_EMBEDDED
     RegisterCoreOptions();
+#endif
 
     static const struct retro_controller_description controllers[] = {
         {"Nintendo 3DS", RETRO_DEVICE_JOYPAD},
@@ -260,6 +265,21 @@ void SetFramebufferCallback(retro_hw_get_current_framebuffer_t cb) {
 
 uintptr_t GetFramebuffer() {
     return framebuffer_cb ? framebuffer_cb() : 0;
+}
+
+unsigned GetVideoViewsStatus() {
+    unsigned status = 0;
+    if (!environ_cb || !environ_cb(RETRO_ENVIRONMENT_GET_VIDEO_VIEWS_STATUS, &status)) {
+        return 0;
+    }
+    return status;
+}
+
+bool SetVideoViews(const struct retro_video_views* views) {
+    if (!environ_cb) {
+        return false;
+    }
+    return environ_cb(RETRO_ENVIRONMENT_SET_VIDEO_VIEWS, const_cast<retro_video_views*>(views));
 }
 
 }; // namespace LibRetro

@@ -38,6 +38,7 @@ if (BSD STREQUAL "OpenBSD")
 endif()
 
 option(ENABLE_LIBRETRO "Build as a LibRetro core" OFF)
+option(DENPOCKET_EMBEDDED "Build citra_libretro as a static library embedded in DenPocket" OFF)
 
 # Some submodules like to pick their own default build type if not specified.
 # Make sure we default to Release build type always, unless the generator has custom types.
@@ -215,7 +216,7 @@ endif()
 
 if(ENABLE_SSE42 AND (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"))
     message(STATUS "SSE4.2 enabled for x86_64")
-    if(MSVC)
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         SET(SSE42_COMPILE_OPTION /arch:SSE4.2)
     else()
         SET(SSE42_COMPILE_OPTION -msse4.1 -msse4.2)

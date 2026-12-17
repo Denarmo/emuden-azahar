@@ -18,6 +18,15 @@
 
 namespace Common {
 
+namespace {
+[[maybe_unused]] inline std::string FormatStrerrorResult(int err, const char* buf) {
+    return err == 0 ? std::string(buf) : std::string("(strerror_r failed to format error)");
+}
+[[maybe_unused]] inline std::string FormatStrerrorResult(const char* msg, const char*) {
+    return msg ? std::string(msg) : std::string("(strerror_r returned null)");
+}
+} // namespace
+
 std::string NativeErrorToString(int e) {
 #ifdef _WIN32
     LPSTR err_str;
@@ -33,20 +42,8 @@ std::string NativeErrorToString(int e) {
     LocalFree(err_str);
     return ret;
 #else
-    char err_str[255];
-#if defined(__GLIBC__) && (_GNU_SOURCE || (_POSIX_C_SOURCE < 200112L && _XOPEN_SOURCE < 600)) ||   \
-    (defined(ANDROID) && !defined(HAVE_LIBRETRO))
-    // Thread safe (GNU-specific)
-    const char* str = strerror_r(e, err_str, sizeof(err_str));
-    return std::string(str);
-#else
-    // Thread safe (XSI-compliant)
-    int second_err = strerror_r(e, err_str, sizeof(err_str));
-    if (second_err != 0) {
-        return "(strerror_r failed to format error)";
-    }
-    return std::string(err_str);
-#endif // GLIBC etc.
+    char err_str[255] = {};
+    return FormatStrerrorResult(strerror_r(e, err_str, sizeof(err_str)), err_str);
 #endif // _WIN32
 }
 
