@@ -495,13 +495,15 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
         nullptr,
         config::category::layout,
         {
+            { "auto", "Auto (Dual on 2-Screen / FullDex Merge on 1-Screen)" },
+            { "fulldex_single", "FullDex One-Screen Merge" },
             { "default", "Default Top-Bottom" },
             { "single_screen", "Single Screen Only" },
             { "large_screen", "Large Screen, Small Screen" },
             { "side_by_side", "Side by Side" },
             { nullptr, nullptr }
         },
-        "default"
+        "auto"
     },
     {
         config::layout::swap_screen,
@@ -1047,6 +1049,22 @@ static void ParseGraphicsOptions(void) {
                                                              config::disabled) == config::enabled;
 }
 
+bool IsFulldexPokemon3dsTitle(u64 program_id) {
+    switch (program_id) {
+    case 0x0004000000055D00ULL: // Pokémon X
+    case 0x0004000000055E00ULL: // Pokémon Y
+    case 0x000400000011C400ULL: // Pokémon Omega Ruby
+    case 0x000400000011C500ULL: // Pokémon Alpha Sapphire
+    case 0x0004000000164800ULL: // Pokémon Sun
+    case 0x0004000000175E00ULL: // Pokémon Moon
+    case 0x00040000001B5000ULL: // Pokémon Ultra Sun
+    case 0x00040000001B5100ULL: // Pokémon Ultra Moon
+        return true;
+    default:
+        return false;
+    }
+}
+
 static Settings::LayoutOption GetLayoutOption(const std::string& name) {
     if (name == "single_screen" || name == "Single Screen Only")
         return Settings::LayoutOption::SingleScreen;
@@ -1074,8 +1092,31 @@ static Settings::StereoRenderOption GetStereoRenderOption(const std::string& nam
 }
 
 static void ParseLayoutOptions(void) {
-    Settings::values.layout_option =
-        GetLayoutOption(LibRetro::FetchVariable(config::layout::layout_option, "default"));
+    std::string mode = LibRetro::FetchVariable(config::layout::layout_option, "auto");
+    LibRetro::settings.layout_mode = mode;
+
+    const bool host_dual =
+        ((LibRetro::GetVideoViewsStatus() & RETRO_VIDEO_VIEWS_STATUS_PRESENTS) != 0) ||
+        (LibRetro::FetchVariable("denpocket_host_displays", "1") == "2");
+
+    if (mode == "fulldex_single") {
+        LibRetro::settings.fulldex_single_active = true;
+        Settings::values.layout_option = Settings::LayoutOption::CustomLayout;
+    } else if (mode == "auto") {
+        if (host_dual) {
+            LibRetro::settings.fulldex_single_active = false;
+            Settings::values.layout_option = Settings::LayoutOption::Default;
+        } else if (IsFulldexPokemon3dsTitle(LibRetro::settings.loaded_program_id)) {
+            LibRetro::settings.fulldex_single_active = true;
+            Settings::values.layout_option = Settings::LayoutOption::CustomLayout;
+        } else {
+            LibRetro::settings.fulldex_single_active = false;
+            Settings::values.layout_option = Settings::LayoutOption::Default;
+        }
+    } else {
+        LibRetro::settings.fulldex_single_active = false;
+        Settings::values.layout_option = GetLayoutOption(mode);
+    }
 
     Settings::values.render_3d =
         GetStereoRenderOption(LibRetro::FetchVariable(config::layout::render_3d, "off"));
@@ -1093,8 +1134,12 @@ static void ParseLayoutOptions(void) {
     Settings::values.disable_right_eye_render =
         (Settings::values.render_3d.GetValue() == Settings::StereoRenderOption::Off);
 
+    // DrawScreens draws top_screen before bottom_screen only when swap_screen is false; keep it
+    // false in FullDex single-screen mode so the docked bottom overlay draws on top of top_screen.
     Settings::values.swap_screen =
-        LibRetro::FetchVariable(config::layout::swap_screen, "Top") == "Bottom";
+        LibRetro::settings.fulldex_single_active
+            ? false
+            : (LibRetro::FetchVariable(config::layout::swap_screen, "Top") == "Bottom");
 
     LibRetro::settings.swap_screen_mode =
         LibRetro::FetchVariable(config::layout::swap_screen_mode, "Toggle");

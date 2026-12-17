@@ -745,6 +745,9 @@ void RendererOpenGL::DrawScreens(const Layout::FramebufferLayout& layout, bool f
 }
 
 void RendererOpenGL::ApplySecondLayerOpacity(float opacity) {
+    state.blend.enabled = (opacity < 1.0f);
+    state.blend.rgb_equation = GL_FUNC_ADD;
+    state.blend.a_equation = GL_FUNC_ADD;
     state.blend.src_rgb_func = GL_CONSTANT_ALPHA;
     state.blend.src_a_func = GL_CONSTANT_ALPHA;
     state.blend.dst_a_func = GL_ONE_MINUS_CONSTANT_ALPHA;
@@ -753,6 +756,7 @@ void RendererOpenGL::ApplySecondLayerOpacity(float opacity) {
 }
 
 void RendererOpenGL::ResetSecondLayerOpacity() {
+    state.blend.enabled = false;
     state.blend.src_rgb_func = GL_ONE;
     state.blend.dst_rgb_func = GL_ZERO;
     state.blend.src_a_func = GL_ONE;

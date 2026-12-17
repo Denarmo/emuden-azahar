@@ -568,11 +568,17 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
     impl->signal_interrupt(Service::GSP::InterruptId::PDC0, 0);
     impl->signal_interrupt(Service::GSP::InterruptId::PDC1, 0);
 
+    impl->last_frame_draw_calls.store(impl->pica.TakeFrameDrawCalls(), std::memory_order_relaxed);
+
     // Present renderered frame.
     impl->renderer->SwapBuffers();
 
     // Reschedule recurrent event
     impl->timing.ScheduleEvent(FRAME_TICKS - cycles_late, impl->vblank_event);
+}
+
+u32 GPU::LastFrameDrawCalls() const {
+    return impl->last_frame_draw_calls.load(std::memory_order_relaxed);
 }
 
 void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow* secondary_window) {

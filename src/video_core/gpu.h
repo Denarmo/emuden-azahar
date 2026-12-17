@@ -96,6 +96,9 @@ public:
 
     void ApplyPerProgramSettings(u64 program_ID);
 
+    /// Returns the number of PICA draw calls recorded during the most recently completed frame.
+    u32 LastFrameDrawCalls() const;
+
 #ifdef ENABLE_FREECAM
     /// Sets the free camera transform, a transform matrix applied to the position
     /// of every vertex.

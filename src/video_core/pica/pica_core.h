@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include "common/common_types.h"
 #include "core/hle/service/gsp/gsp_interrupt.h"
 #include "video_core/pica/dirty_regs.h"
@@ -404,7 +405,12 @@ public:
 
     RenderPropertiesGuess GuessCmdRenderProperties(PAddr list, u32 size);
 
+    u32 TakeFrameDrawCalls() {
+        return frame_draw_calls.exchange(0, std::memory_order_relaxed);
+    }
+
 private:
+    std::atomic<u32> frame_draw_calls{0};
     Memory::MemorySystem& memory;
     VideoCore::RasterizerInterface* rasterizer;
     std::shared_ptr<DebugContext> debug_context;

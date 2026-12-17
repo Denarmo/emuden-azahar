@@ -5,6 +5,7 @@
 #pragma once
 
 #include <string>
+#include "common/common_types.h"
 #include "core/hle/service/cfg/cfg.h"
 
 namespace LibRetro {
@@ -14,6 +15,14 @@ enum CStickFunction { Both, CStick, Touchscreen };
 struct CoreSettings {
 
     std::string file_path;
+
+    u64 loaded_program_id = 0;
+
+    std::string layout_mode = "auto";
+
+    bool fulldex_single_active = false;
+
+    int fulldex_override_mode = 0; // 0 = Auto, 1 = TopOnly, 2 = BottomOnly
 
     float analog_deadzone = 1.f;
 
@@ -37,6 +46,7 @@ struct CoreSettings {
 
 } extern settings;
 
+bool IsFulldexPokemon3dsTitle(u64 program_id);
 void RegisterCoreOptions(void);
 void ParseCoreOptions(void);
 

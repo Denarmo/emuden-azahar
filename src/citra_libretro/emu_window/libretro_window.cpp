@@ -118,7 +118,8 @@ void EmuWindow_LibRetro::SwapBuffers() {
         // The 3DS framebuffer is portrait-oriented; ScreenInfo stores pixels
         // column-major so the transpose gives us the landscape orientation:
         //   display (dx, dy) -> ScreenInfo (x=dy, y=dx)
-        auto blit_screen = [&](VideoCore::ScreenId screen_id, const Common::Rectangle<u32>& rect) {
+        auto blit_screen = [&](VideoCore::ScreenId screen_id, const Common::Rectangle<u32>& rect,
+                               float opacity) {
             const auto& info = renderer.Screen(screen_id);
             if (info.pixels.empty())
                 return;
@@ -131,6 +132,9 @@ void EmuWindow_LibRetro::SwapBuffers() {
             // Landscape display dimensions (transposed from portrait storage)
             const u32 native_w = info.height;
             const u32 native_h = info.width;
+            const bool blend = opacity < 0.99f;
+            const u32 alpha = static_cast<u32>(std::clamp(opacity, 0.0f, 1.0f) * 256.0f);
+            const u32 inv_alpha = 256u - alpha;
 
             for (u32 oy = 0; oy < rect_h; oy++) {
                 for (u32 ox = 0; ox < rect_w; ox++) {
@@ -146,19 +150,25 @@ void EmuWindow_LibRetro::SwapBuffers() {
                                            static_cast<size_t>(rect.left + ox) * 4;
 
                     // RGBA -> XRGB8888 (little-endian: B, G, R, 0)
-                    data[dst_off + 0] = src[2];
-                    data[dst_off + 1] = src[1];
-                    data[dst_off + 2] = src[0];
+                    if (blend) {
+                        data[dst_off + 0] = static_cast<u8>((src[2] * alpha + data[dst_off + 0] * inv_alpha) >> 8);
+                        data[dst_off + 1] = static_cast<u8>((src[1] * alpha + data[dst_off + 1] * inv_alpha) >> 8);
+                        data[dst_off + 2] = static_cast<u8>((src[0] * alpha + data[dst_off + 2] * inv_alpha) >> 8);
+                    } else {
+                        data[dst_off + 0] = src[2];
+                        data[dst_off + 1] = src[1];
+                        data[dst_off + 2] = src[0];
+                    }
                     data[dst_off + 3] = 0;
                 }
             }
         };
 
         if (layout.top_screen_enabled) {
-            blit_screen(VideoCore::ScreenId::TopLeft, layout.top_screen);
+            blit_screen(VideoCore::ScreenId::TopLeft, layout.top_screen, layout.top_opacity);
         }
         if (layout.bottom_screen_enabled) {
-            blit_screen(VideoCore::ScreenId::Bottom, layout.bottom_screen);
+            blit_screen(VideoCore::ScreenId::Bottom, layout.bottom_screen, layout.bottom_opacity);
         }
 
         // Software cursor rendering with framebuffer access
@@ -206,6 +216,23 @@ void EmuWindow_LibRetro::PollEvents() {
 
     // TODO: Poll for right click for motion emu
 
+    if (LibRetro::settings.fulldex_single_active && LibRetro::settings.fulldex_override_mode == 1 &&
+        LibRetro::settings.enable_touch_touchscreen &&
+        LibRetro::CheckInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) &&
+        width > 0 && height > 0) {
+        const auto pointerX =
+            LibRetro::CheckInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
+        const auto pointerY =
+            LibRetro::CheckInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
+        const int newX = static_cast<int>((pointerX + 0x7fff) / static_cast<float>(0x7fff * 2) * width);
+        const int newY =
+            static_cast<int>((pointerY + 0x7fff) / static_cast<float>(0x7fff * 2) * height);
+        if (newX >= width * 60 / 100 && newY >= height * 60 / 100) {
+            LibRetro::settings.fulldex_override_mode = 0;
+            ApplyFulldexSingleLayout(true);
+        }
+    }
+
     if (enableEmulatedPointer && tracker) {
         tracker->Update(width, height, GetFramebufferLayout());
 
@@ -241,6 +268,12 @@ LayoutGeometry ComputeLayoutGeometry() {
     bool emulated_pointer = true;
 
     float scaling = Settings::values.resolution_factor.GetValue();
+    if (LibRetro::settings.fulldex_single_active) {
+        baseX = static_cast<unsigned>(Core::kScreenTopWidth * scaling);
+        baseY = static_cast<unsigned>(Core::kScreenTopHeight * scaling);
+        return {baseX, baseY, true};
+    }
+
     bool swapped = Settings::values.swap_screen.GetValue();
 
     switch (Settings::values.layout_option.GetValue()) {
@@ -293,6 +326,91 @@ LayoutGeometry ComputeLayoutGeometry() {
     return {baseX, baseY, emulated_pointer};
 }
 
+void EmuWindow_LibRetro::ApplyFulldexSingleLayout(bool force) {
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    const int ovr = LibRetro::settings.fulldex_override_mode;
+    const int state_key = (ovr << 2) | (fulldex_menu_mode ? 1 : 0);
+    if (!force && state_key == last_fulldex_state) {
+        return;
+    }
+    last_fulldex_state = state_key;
+
+    const u32 W = static_cast<u32>(width);
+    const u32 H = static_cast<u32>(height);
+    Layout::FramebufferLayout layout{};
+    layout.width = W;
+    layout.height = H;
+    layout.is_rotated = true;
+    layout.render_3d_mode = get3DMode();
+    layout.top_opacity = 1.0f;
+
+    if (ovr == 1) { // TopOnly
+        layout.top_screen_enabled = true;
+        layout.top_screen = {0, 0, W, H};
+        layout.bottom_screen_enabled = false;
+        layout.bottom_screen = {0, 0, 0, 0};
+        layout.bottom_opacity = 0.0f;
+    } else if (ovr == 2) { // BottomOnly
+        layout.top_screen_enabled = false;
+        layout.top_screen = {0, 0, 0, 0};
+        const u32 bh = H;
+        const u32 bw = std::min(W, (bh * 4) / 3);
+        const u32 bx = (W - bw) / 2;
+        layout.bottom_screen_enabled = true;
+        layout.bottom_screen = {bx, 0, bx + bw, bh};
+        layout.bottom_opacity = 1.0f;
+    } else if (fulldex_menu_mode) { // 2D menu split (Title, Bag, Party, PC Box, Save, Naming)
+        const u32 pad = std::max<u32>(2, H / 48);
+        u32 bw = (W * 56) / 100;
+        const u32 bh = std::min(H - pad * 2, (bw * 3) / 4);
+        bw = (bh * 4) / 3;
+        const u32 bx = W - bw - pad;
+        const u32 by = (H - bh) / 2;
+
+        const u32 avail_tw = (bx > pad * 2) ? (bx - pad * 2) : (W / 3);
+        const u32 th = std::min(H - pad * 2, (avail_tw * 3) / 5);
+        const u32 tw = std::min(avail_tw, (th * 5) / 3);
+        const u32 tx = pad;
+        const u32 ty = (H - th) / 2;
+
+        layout.top_screen_enabled = true;
+        layout.top_screen = {tx, ty, tx + tw, ty + th};
+        layout.bottom_screen_enabled = true;
+        layout.bottom_screen = {bx, by, bx + bw, by + bh};
+        layout.bottom_opacity = 1.0f;
+    } else { // 3D Overworld / Battle: fullscreen top + docked bottom-right touch PiP
+        const u32 pad = std::max<u32>(2, H / 48);
+        const u32 bh = std::max<u32>(24, (H * 36) / 100);
+        const u32 bw = std::min(W - pad * 2, (bh * 4) / 3);
+        const u32 bx = W - bw - pad;
+        const u32 by = H - bh - pad;
+
+        layout.top_screen_enabled = true;
+        layout.top_screen = {0, 0, W, H};
+        layout.bottom_screen_enabled = true;
+        layout.bottom_screen = {bx, by, bx + bw, by + bh};
+        layout.bottom_opacity = 0.92f;
+    }
+
+    NotifyFramebufferLayoutChanged(layout);
+    doCleanFrame = true;
+}
+
+void EmuWindow_LibRetro::TickFulldexSingleLayout(u32 last_frame_draw_calls) {
+    if (!LibRetro::settings.fulldex_single_active) {
+        return;
+    }
+    if (last_frame_draw_calls > 0) {
+        fulldex_zero_3d_streak = 0;
+        fulldex_menu_mode = false;
+    } else if (++fulldex_zero_3d_streak >= 10) {
+        fulldex_menu_mode = true;
+    }
+    ApplyFulldexSingleLayout(false);
+}
+
 void EmuWindow_LibRetro::UpdateLayout() {
     auto geom = ComputeLayoutGeometry();
     unsigned baseX = geom.width;
@@ -315,7 +433,14 @@ void EmuWindow_LibRetro::UpdateLayout() {
     width = baseX;
     height = baseY;
 
-    UpdateCurrentFramebufferLayout(baseX, baseY);
+    if (LibRetro::settings.fulldex_single_active) {
+        fulldex_zero_3d_streak = 0;
+        fulldex_menu_mode = false;
+        last_fulldex_state = -1;
+        ApplyFulldexSingleLayout(true);
+    } else {
+        UpdateCurrentFramebufferLayout(baseX, baseY);
+    }
     SyncVideoViews(true);
 
     doCleanFrame = true;
@@ -324,7 +449,8 @@ void EmuWindow_LibRetro::UpdateLayout() {
 void EmuWindow_LibRetro::SyncVideoViews(bool force) {
     const unsigned status = LibRetro::GetVideoViewsStatus();
     const auto& layout = GetFramebufferLayout();
-    const bool wants_views = (status & RETRO_VIDEO_VIEWS_STATUS_PRESENTS) != 0 &&
+    const bool wants_views = !LibRetro::settings.fulldex_single_active &&
+                             (status & RETRO_VIDEO_VIEWS_STATUS_PRESENTS) != 0 &&
                              layout.top_screen_enabled && layout.bottom_screen_enabled &&
                              layout.top_screen.GetWidth() > 0 && layout.top_screen.GetHeight() > 0 &&
                              layout.bottom_screen.GetWidth() > 0 && layout.bottom_screen.GetHeight() > 0;

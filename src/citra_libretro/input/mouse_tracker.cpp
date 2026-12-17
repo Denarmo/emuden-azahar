@@ -116,7 +116,8 @@ void MouseTracker::Update(int bufferWidth, int bufferHeight,
         auto newX = static_cast<int>((pointerX + 0x7fff) / (float)(0x7fff * 2) * bufferWidth);
         auto newY = static_cast<int>((pointerY + 0x7fff) / (float)(0x7fff * 2) * bufferHeight);
 
-        if ((pointerX != 0 || pointerY != 0) && (newX != lastMouseX || newY != lastMouseY)) {
+        if ((pointerX != 0 || pointerY != 0) &&
+            (newX != lastMouseX || newY != lastMouseY || !isPressed)) {
             if (layout.IsWithinTouchscreen(newX, newY) || isPressed) {
                 lastMouseX = newX;
                 lastMouseY = newY;

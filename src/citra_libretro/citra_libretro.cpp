@@ -373,29 +373,37 @@ void retro_run() {
     bool screen_swap_btn =
         !!LibRetro::CheckInput(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3);
     if (screen_swap_btn != screen_swap_button_state) {
-        if (LibRetro::settings.swap_screen_mode == "Toggle") {
-            if (!screen_swap_button_state)
-                screens_swapped = !screens_swapped;
-
-            if (screens_swapped)
-                Settings::values.swap_screen =
-                    LibRetro::FetchVariable("citra_swap_screen", "Top") != "Bottom";
-            else
-                Settings::values.swap_screen =
-                    LibRetro::FetchVariable("citra_swap_screen", "Top") == "Bottom";
+        if (LibRetro::settings.fulldex_single_active) {
+            if (!screen_swap_button_state && screen_swap_btn) {
+                LibRetro::settings.fulldex_override_mode =
+                    (LibRetro::settings.fulldex_override_mode + 1) % 3;
+                emu_instance->emu_window->ApplyFulldexSingleLayout(true);
+            }
         } else {
-            if (screen_swap_btn)
-                Settings::values.swap_screen =
-                    LibRetro::FetchVariable("citra_swap_screen", "Top") != "Bottom";
-            else
-                Settings::values.swap_screen =
-                    LibRetro::FetchVariable("citra_swap_screen", "Top") == "Bottom";
+            if (LibRetro::settings.swap_screen_mode == "Toggle") {
+                if (!screen_swap_button_state)
+                    screens_swapped = !screens_swapped;
+
+                if (screens_swapped)
+                    Settings::values.swap_screen =
+                        LibRetro::FetchVariable("citra_swap_screen", "Top") != "Bottom";
+                else
+                    Settings::values.swap_screen =
+                        LibRetro::FetchVariable("citra_swap_screen", "Top") == "Bottom";
+            } else {
+                if (screen_swap_btn)
+                    Settings::values.swap_screen =
+                        LibRetro::FetchVariable("citra_swap_screen", "Top") != "Bottom";
+                else
+                    Settings::values.swap_screen =
+                        LibRetro::FetchVariable("citra_swap_screen", "Top") == "Bottom";
+            }
+
+            Core::System::GetInstance().ApplySettings();
+
+            // Update the framebuffer sizing.
+            emu_instance->emu_window->UpdateLayout();
         }
-
-        Core::System::GetInstance().ApplySettings();
-
-        // Update the framebuffer sizing.
-        emu_instance->emu_window->UpdateLayout();
 
         screen_swap_button_state = screen_swap_btn;
     }
@@ -443,6 +451,11 @@ void retro_run() {
 
             LibRetro::DisplayMessage(msg.c_str());
         }
+    }
+
+    if (LibRetro::settings.fulldex_single_active) {
+        emu_instance->emu_window->TickFulldexSingleLayout(
+            Core::System::GetInstance().GPU().LastFrameDrawCalls());
     }
 }
 
@@ -545,6 +558,15 @@ static bool do_load_game() {
 
     u64 program_id{};
     Core::System::GetInstance().GetAppLoader().ReadProgramId(program_id);
+    if (program_id != LibRetro::settings.loaded_program_id) {
+        const bool prev_fulldex = LibRetro::settings.fulldex_single_active;
+        LibRetro::settings.loaded_program_id = program_id;
+        LibRetro::ParseCoreOptions();
+        if (LibRetro::settings.fulldex_single_active != prev_fulldex && emu_instance &&
+            emu_instance->emu_window) {
+            emu_instance->emu_window->UpdateLayout();
+        }
+    }
     Core::System::GetInstance().GPU().ApplyPerProgramSettings(program_id);
 
     StopAndJoinPrecompile();
@@ -792,9 +814,15 @@ bool retro_load_game(const struct retro_game_info* info) {
             }
             return false;
         }
+        u64 early_program_id = 0;
+        loader->ReadProgramId(early_program_id);
+        LibRetro::settings.loaded_program_id = early_program_id;
+        LibRetro::settings.fulldex_override_mode = 0;
         // Stash the loader so System::Load can reuse it instead of re-opening
         Core::System::GetInstance().RegisterAppLoaderEarly(loader);
     }
+
+    LibRetro::ParseCoreOptions();
 
     if (!LibRetro::SetPixelFormat(RETRO_PIXEL_FORMAT_XRGB8888)) {
         LibRetro::DisplayMessage("XRGB8888 is not supported.");
@@ -881,6 +909,9 @@ void retro_unload_game() {
     StopAndJoinPrecompile();
     VideoCore::RasterizerInterface::SetSwitchDiskResourcesCallback(nullptr);
     Core::System::GetInstance().Shutdown();
+    LibRetro::settings.loaded_program_id = 0;
+    LibRetro::settings.fulldex_single_active = false;
+    LibRetro::settings.fulldex_override_mode = 0;
     if (emu_instance) {
         emu_instance->game_loaded = false;
     }

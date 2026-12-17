@@ -42,6 +42,12 @@ public:
     /// Prepares the window for rendering
     void UpdateLayout();
 
+    /// Updates overlapping 1-screen FullDex layout inside the current framebuffer without resizing.
+    void ApplyFulldexSingleLayout(bool force = false);
+
+    /// Switches between 3D gameplay overlay and 2D menu split based on per-frame 3D draw activity.
+    void TickFulldexSingleLayout(u32 last_frame_draw_calls);
+
     /// States whether a frame has been submitted. Resets after call.
     bool HasSubmittedFrame();
 
@@ -82,6 +88,10 @@ private:
     std::unique_ptr<LibRetro::Input::MouseTracker> tracker = nullptr;
 
     bool enableEmulatedPointer = false;
+
+    int fulldex_zero_3d_streak = 0;
+    bool fulldex_menu_mode = false;
+    int last_fulldex_state = -1;
 
     bool last_views_active = false;
     int last_views_w = 0;

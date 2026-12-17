@@ -1046,6 +1046,7 @@ void PicaCore::DrawImmediate() {
 
 void PicaCore::DrawArrays(bool is_indexed) {
     MICROPROFILE_SCOPE(GPU_Drawing);
+    frame_draw_calls.fetch_add(1, std::memory_order_relaxed);
 
     // Track vertex in the debug recorder.
     if (debug_context) {
