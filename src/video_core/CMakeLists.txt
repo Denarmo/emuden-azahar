@@ -9,6 +9,10 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     custom_textures/material.h
     debug_utils/debug_utils.cpp
     debug_utils/debug_utils.h
+    fulldex_battle_shaders.h
+    fulldex_overlay.h
+    fulldex_sights.h
+    fulldex_wide.h
     gpu.cpp
     gpu.h
     gpu_debugger.h

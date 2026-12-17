@@ -5,12 +5,14 @@
 #pragma once
 
 #include <memory>
+#include <span>
 #include <tuple>
 #include <utility>
 
 #include "common/common_types.h"
 #include "core/3ds.h"
 #include "core/frontend/framebuffer_layout.h"
+#include "video_core/fulldex_overlay.h"
 
 namespace Common {
 class DynamicLibrary;
@@ -208,6 +210,17 @@ public:
      * @param framebuffer_y Framebuffer y-coordinate
      */
     void TouchMoved(unsigned framebuffer_x, unsigned framebuffer_y);
+
+    /// Press at normalized [0, 1] bottom-screen coordinates (used by FullDex cut-out battle buttons)
+    bool TouchPressedNormalized(float nx, float ny);
+
+    /// Move an active touch to normalized [0, 1] bottom-screen coordinates
+    void TouchMovedNormalized(float nx, float ny);
+
+    /// Optional GPU-drawn battle button pieces provided by FullDex single-screen mode
+    virtual std::span<const VideoCore::FullDexBattlePiece> GetFullDexBattlePieces() const {
+        return {};
+    }
 
     /**
      * Returns currently active configuration.

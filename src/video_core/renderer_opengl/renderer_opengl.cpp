@@ -9,6 +9,7 @@
 #include "core/frontend/emu_window.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/memory.h"
+#include "video_core/fulldex_battle_shaders.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_opengl/gl_state.h"
 #include "video_core/renderer_opengl/gl_texture_mailbox.h"
@@ -741,7 +742,114 @@ void RendererOpenGL::DrawScreens(const Layout::FramebufferLayout& layout, bool f
             DrawBottomScreen(layout, additional_screen);
         }
     }
+    DrawFullDexBattlePieces(layout, flipped);
     ResetSecondLayerOpacity();
+}
+
+void RendererOpenGL::DrawFullDexBattlePieces(const Layout::FramebufferLayout& layout,
+                                             bool flipped) {
+    if (layout.width == 0 || layout.height == 0) {
+        return;
+    }
+    const auto pieces = render_window.GetFullDexBattlePieces();
+    if (pieces.empty()) {
+        return;
+    }
+    const auto& bot = screen_infos[2];
+    if (bot.display_texture == 0) {
+        return;
+    }
+
+    if (!fulldex_battle_initialized) {
+        fulldex_battle_initialized = true;
+        fulldex_battle_shader.Create(VideoCore::FullDexShaders::OPENGL_BATTLE_VERT,
+                                     VideoCore::FullDexShaders::OPENGL_BATTLE_FRAG_BODY);
+        if (fulldex_battle_shader.handle != 0) {
+            const GLint attr_pos = glGetAttribLocation(fulldex_battle_shader.handle, "vert_pos");
+            const GLint attr_local = glGetAttribLocation(fulldex_battle_shader.handle, "vert_local");
+            fulldex_u_bot_tex = glGetUniformLocation(fulldex_battle_shader.handle, "bot_tex");
+            fulldex_u_bot_tc = glGetUniformLocation(fulldex_battle_shader.handle, "bot_tc");
+            fulldex_u_p4 = glGetUniformLocation(fulldex_battle_shader.handle, "p4");
+
+            fulldex_battle_vbo.Create();
+            fulldex_battle_vao.Create();
+            state.draw.vertex_array = fulldex_battle_vao.handle;
+            state.draw.vertex_buffer = fulldex_battle_vbo.handle;
+            state.Apply();
+
+            glBufferData(GL_ARRAY_BUFFER, sizeof(ScreenRectVertex) * 4, nullptr, GL_STREAM_DRAW);
+            if (attr_pos >= 0) {
+                glVertexAttribPointer(attr_pos, 2, GL_FLOAT, GL_FALSE, sizeof(ScreenRectVertex),
+                                      (GLvoid*)offsetof(ScreenRectVertex, position));
+                glEnableVertexAttribArray(attr_pos);
+            }
+            if (attr_local >= 0) {
+                glVertexAttribPointer(attr_local, 2, GL_FLOAT, GL_FALSE, sizeof(ScreenRectVertex),
+                                      (GLvoid*)offsetof(ScreenRectVertex, tex_coord));
+                glEnableVertexAttribArray(attr_local);
+            }
+        }
+    }
+
+    if (fulldex_battle_shader.handle == 0) {
+        return;
+    }
+
+    const GLuint prev_prog = state.draw.shader_program;
+    const GLuint prev_vao = state.draw.vertex_array;
+    const GLuint prev_vbo = state.draw.vertex_buffer;
+
+    state.draw.shader_program = fulldex_battle_shader.handle;
+    state.draw.vertex_array = fulldex_battle_vao.handle;
+    state.draw.vertex_buffer = fulldex_battle_vbo.handle;
+    state.blend.enabled = true;
+    state.blend.rgb_equation = GL_FUNC_ADD;
+    state.blend.a_equation = GL_FUNC_ADD;
+    state.blend.src_rgb_func = GL_SRC_ALPHA;
+    state.blend.dst_rgb_func = GL_ONE_MINUS_SRC_ALPHA;
+    state.blend.src_a_func = GL_ONE;
+    state.blend.dst_a_func = GL_ONE_MINUS_SRC_ALPHA;
+    state.texture_units[0].texture_2d = bot.display_texture;
+    state.texture_units[0].sampler = samplers[1].handle;
+    state.Apply();
+
+    glUniform1i(fulldex_u_bot_tex, 0);
+    glUniform4f(fulldex_u_bot_tc, bot.display_texcoords.left, bot.display_texcoords.top,
+                bot.display_texcoords.right, bot.display_texcoords.bottom);
+
+    const float buf_w = static_cast<float>(layout.width);
+    const float buf_h = static_cast<float>(layout.height);
+    for (const auto& pc : pieces) {
+        const float x = static_cast<float>(pc.to[0]);
+        const float y = static_cast<float>(pc.to[1]);
+        const float w = static_cast<float>(pc.to[2]);
+        const float h = static_cast<float>(pc.to[3]);
+        if (w <= 0.f || h <= 0.f) {
+            continue;
+        }
+        const float x0 = (x / buf_w) * 2.0f - 1.0f;
+        const float x1 = ((x + w) / buf_w) * 2.0f - 1.0f;
+        const float y0 = flipped ? ((y / buf_h) * 2.0f - 1.0f) : (1.0f - (y / buf_h) * 2.0f);
+        const float y1 =
+            flipped ? (((y + h) / buf_h) * 2.0f - 1.0f) : (1.0f - ((y + h) / buf_h) * 2.0f);
+
+        const std::array<ScreenRectVertex, 4> vertices = {{
+            ScreenRectVertex(x0, y0, 0.0f, 0.0f),
+            ScreenRectVertex(x1, y0, w, 0.0f),
+            ScreenRectVertex(x0, y1, 0.0f, h),
+            ScreenRectVertex(x1, y1, w, h),
+        }};
+        glUniform4fv(fulldex_u_p4, 20, pc.p.data());
+        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices.data());
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    state.texture_units[0].texture_2d = 0;
+    state.texture_units[0].sampler = 0;
+    state.draw.shader_program = prev_prog;
+    state.draw.vertex_array = prev_vao;
+    state.draw.vertex_buffer = prev_vbo;
+    state.Apply();
 }
 
 void RendererOpenGL::ApplySecondLayerOpacity(float opacity) {

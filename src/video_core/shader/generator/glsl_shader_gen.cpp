@@ -42,7 +42,19 @@ R"(    mat4 freecam_matrix;
     bool freecam_skip_2d;
 )"
 #endif
-R"(};
+R"(    vec4 fd_wide;
+};
+
+// FullDex: WIDESCREEN WORLD and BATTLE ZOOM (video_core/fulldex_wide.h)
+vec4 FdWide(vec4 p) {
+    if (abs(p.w - 1.0) > 0.0001) {
+        p.x *= fd_wide.x;
+        p.y *= fd_wide.y;
+    } else if (fd_wide.w == 0.0 || abs(p.y) < 0.999 * abs(p.w)) {
+        p.y *= fd_wide.z;
+    }
+    return p;
+}
 
 const vec2 EPSILON_Z = vec2(0.000001f, -1.00001f);
 
@@ -72,10 +84,10 @@ vec4 ApplyFreeCam(vec4 clip_pos) {
 
 #ifdef ENABLE_FREECAM
 constexpr std::string_view PositionOutput =
-    "    gl_Position = ApplyFreeCam(vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w));\n";
+    "    gl_Position = FdWide(ApplyFreeCam(vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w)));\n";
 #else
 constexpr std::string_view PositionOutput =
-    "    gl_Position = vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w);\n";
+    "    gl_Position = FdWide(vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w));\n";
 #endif
 
 static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_planes,

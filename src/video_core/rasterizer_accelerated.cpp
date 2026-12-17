@@ -7,6 +7,7 @@
 #include "common/math_util.h"
 #include "core/memory.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/fulldex_wide.h"
 #include "video_core/rasterizer_accelerated.h"
 
 namespace VideoCore {
@@ -159,6 +160,19 @@ void RasterizerAccelerated::SyncDrawUniforms() {
     const bool is_flipped = regs.framebuffer.framebuffer.IsFlipped();
     const bool prev_flipped = std::exchange(vs_data.flip_viewport, is_flipped);
     vs_data_dirty |= is_flipped != prev_flipped;
+
+    // FullDex: WIDESCREEN WORLD and BATTLE ZOOM scales for this viewport (video_core/fulldex_wide.h)
+    {
+        const auto& om = regs.framebuffer.output_merger;
+        const bool fd_nozoom = !om.depth_test_enable && !om.depth_write_enable;
+        const auto fw = FullDexWide::For(regs.rasterizer.viewport_size_x,
+                                         regs.rasterizer.viewport_size_y, fd_nozoom);
+        const Common::Vec4f v{fw.persp_x, fw.persp_y, fw.ortho_y, fw.keep_edges};
+        if (v != vs_data.fd_wide) {
+            vs_data.fd_wide = v;
+            vs_data_dirty = true;
+        }
+    }
 
     // Sync clip plane uniforms
     if (dirty.CheckClipping()) {

@@ -187,6 +187,23 @@ void EmuWindow::TouchMoved(unsigned framebuffer_x, unsigned framebuffer_y) {
     TouchPressed(framebuffer_x, framebuffer_y);
 }
 
+bool EmuWindow::TouchPressedNormalized(float nx, float ny) {
+    std::scoped_lock guard(touch_state->mutex);
+    touch_state->touch_x = std::clamp(nx, 0.0f, 1.0f);
+    touch_state->touch_y = std::clamp(ny, 0.0f, 1.0f);
+    if (!touch_state->touch_pressed) {
+        touch_state->press_count++;
+    }
+    touch_state->touch_pressed = true;
+    return true;
+}
+
+void EmuWindow::TouchMovedNormalized(float nx, float ny) {
+    if (!touch_state->touch_pressed)
+        return;
+    TouchPressedNormalized(nx, ny);
+}
+
 void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_portrait_mode) {
     Layout::FramebufferLayout layout;
     const Settings::LayoutOption layout_option = Settings::values.layout_option.GetValue();

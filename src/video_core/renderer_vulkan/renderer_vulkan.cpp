@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/memory_detect.h"
@@ -9,6 +10,7 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/frontend/emu_window.h"
+#include "video_core/fulldex_battle_shaders.h"
 #include "video_core/gpu.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
@@ -59,6 +61,18 @@ constexpr std::array<f32, 4 * 4> MakeOrthographicMatrix(u32 width, u32 height) {
 constexpr static std::array<vk::DescriptorSetLayoutBinding, 1> PRESENT_BINDINGS = {{
     {0, vk::DescriptorType::eCombinedImageSampler, 3, vk::ShaderStageFlagBits::eFragment},
 }};
+
+constexpr static std::array<vk::DescriptorSetLayoutBinding, 2> FULLDEX_BATTLE_BINDINGS = {{
+    {0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment},
+    {1, vk::DescriptorType::eUniformBufferDynamic, 1, vk::ShaderStageFlagBits::eFragment},
+}};
+
+struct FullDexBattleUBO {
+    std::array<f32, 4> bot_tc{};
+    std::array<f32, 80> p{};
+};
+
+constexpr u32 FULLDEX_UBO_BUFFER_SIZE = 256 * 1024;
 
 namespace {
 static bool IsLowRefreshRate() {
@@ -125,7 +139,10 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
                                          renderpass_cache,
                                          update_queue,
                                          main_present_window.ImageCount()},
-      present_heap{instance, scheduler.GetMasterSemaphore(), PRESENT_BINDINGS, 32} {
+      present_heap{instance, scheduler.GetMasterSemaphore(), PRESENT_BINDINGS, 32},
+      fulldex_battle_heap{instance, scheduler.GetMasterSemaphore(), FULLDEX_BATTLE_BINDINGS, 32},
+      fulldex_battle_ubo{instance, scheduler, vk::BufferUsageFlagBits::eUniformBuffer,
+                         FULLDEX_UBO_BUFFER_SIZE} {
     CompileShaders();
     BuildLayouts();
     BuildPipelines();
@@ -159,6 +176,10 @@ RendererVulkan::~RendererVulkan() {
     device.destroyPipeline(cursor_pipeline);
     device.destroyShaderModule(cursor_vertex_shader);
     device.destroyShaderModule(cursor_fragment_shader);
+
+    device.destroyPipeline(fulldex_battle_pipeline);
+    device.destroyShaderModule(fulldex_battle_vert_shader);
+    device.destroyShaderModule(fulldex_battle_frag_shader);
 }
 
 void RendererVulkan::PrepareRendertarget() {
@@ -311,6 +332,13 @@ void RendererVulkan::CompileShaders() {
     cursor_fragment_shader =
         Compile(HostShaders::VULKAN_CURSOR_FRAG, vk::ShaderStageFlagBits::eFragment, device);
 
+    fulldex_battle_vert_shader =
+        Compile(VideoCore::FullDexShaders::VULKAN_BATTLE_VERT, vk::ShaderStageFlagBits::eVertex,
+                device);
+    fulldex_battle_frag_shader =
+        Compile(VideoCore::FullDexShaders::VULKAN_BATTLE_FRAG, vk::ShaderStageFlagBits::eFragment,
+                device);
+
     for (std::size_t i = 0; i < present_samplers.size(); i++) {
         const bool linear = i == 0;
         const vk::Filter filter_mode = linear ? vk::Filter::eLinear : vk::Filter::eNearest;
@@ -354,6 +382,16 @@ void RendererVulkan::BuildLayouts() {
 
     const vk::PipelineLayoutCreateInfo cursor_layout_info = {};
     cursor_pipeline_layout = instance.GetDevice().createPipelineLayoutUnique(cursor_layout_info);
+
+    const auto battle_set_layout = fulldex_battle_heap.Layout();
+    const vk::PipelineLayoutCreateInfo battle_layout_info = {
+        .setLayoutCount = 1,
+        .pSetLayouts = &battle_set_layout,
+        .pushConstantRangeCount = 0,
+        .pPushConstantRanges = nullptr,
+    };
+    fulldex_battle_pipeline_layout =
+        instance.GetDevice().createPipelineLayoutUnique(battle_layout_info);
 }
 
 void RendererVulkan::BuildPipelines() {
@@ -603,6 +641,70 @@ void RendererVulkan::BuildPipelines() {
             instance.GetDevice().createGraphicsPipeline({}, cursor_pipeline_info);
         ASSERT_MSG(result == vk::Result::eSuccess, "Unable to build cursor pipeline");
         cursor_pipeline = pipeline;
+    }
+
+    // Build FullDex cut-out battle buttons pipeline (alpha blending over top screen)
+    {
+        const vk::PipelineColorBlendAttachmentState battle_blend_attachment = {
+            .blendEnable = true,
+            .srcColorBlendFactor = vk::BlendFactor::eSrcAlpha,
+            .dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
+            .colorBlendOp = vk::BlendOp::eAdd,
+            .srcAlphaBlendFactor = vk::BlendFactor::eOne,
+            .dstAlphaBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
+            .alphaBlendOp = vk::BlendOp::eAdd,
+            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+        };
+
+        const vk::PipelineColorBlendStateCreateInfo battle_color_blending = {
+            .logicOpEnable = false,
+            .attachmentCount = 1,
+            .pAttachments = &battle_blend_attachment,
+        };
+
+        const std::array battle_dynamic_states = {
+            vk::DynamicState::eViewport,
+            vk::DynamicState::eScissor,
+        };
+
+        const vk::PipelineDynamicStateCreateInfo battle_dynamic_info = {
+            .dynamicStateCount = static_cast<u32>(battle_dynamic_states.size()),
+            .pDynamicStates = battle_dynamic_states.data(),
+        };
+
+        const std::array battle_shader_stages = {
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eVertex,
+                .module = fulldex_battle_vert_shader,
+                .pName = "main",
+            },
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eFragment,
+                .module = fulldex_battle_frag_shader,
+                .pName = "main",
+            },
+        };
+
+        const vk::GraphicsPipelineCreateInfo battle_pipeline_info = {
+            .stageCount = static_cast<u32>(battle_shader_stages.size()),
+            .pStages = battle_shader_stages.data(),
+            .pVertexInputState = &vertex_input_info,
+            .pInputAssemblyState = &input_assembly,
+            .pViewportState = &viewport_info,
+            .pRasterizationState = &raster_state,
+            .pMultisampleState = &multisampling,
+            .pDepthStencilState = &depth_info,
+            .pColorBlendState = &battle_color_blending,
+            .pDynamicState = &battle_dynamic_info,
+            .layout = *fulldex_battle_pipeline_layout,
+            .renderPass = main_present_window.Renderpass(),
+        };
+
+        const auto [result, pipeline] =
+            instance.GetDevice().createGraphicsPipeline({}, battle_pipeline_info);
+        ASSERT_MSG(result == vk::Result::eSuccess, "Unable to build FullDex battle pipeline");
+        fulldex_battle_pipeline = pipeline;
     }
 }
 
@@ -1058,9 +1160,98 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
         }
     }
 
+    DrawFullDexBattlePieces(layout);
     DrawCursor(layout);
 
     scheduler.Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRenderPass(); });
+}
+
+void RendererVulkan::DrawFullDexBattlePieces(const Layout::FramebufferLayout& layout) {
+    if (isSecondaryWindow || layout.width == 0 || layout.height == 0 || !fulldex_battle_pipeline) {
+        return;
+    }
+    const auto pieces = render_window.GetFullDexBattlePieces();
+    if (pieces.empty()) {
+        return;
+    }
+    const auto& bot = screen_infos[2];
+    if (!bot.image_view) {
+        return;
+    }
+
+    const u32 stride =
+        Common::AlignUp(static_cast<u32>(sizeof(FullDexBattleUBO)),
+                        std::max<u32>(1u, static_cast<u32>(instance.UniformMinAlignment())));
+    const u64 ubo_total = static_cast<u64>(stride) * pieces.size();
+    const u64 vtx_total = static_cast<u64>(sizeof(ScreenRectVertex)) * 4 * pieces.size();
+    if (ubo_total > FULLDEX_UBO_BUFFER_SIZE) {
+        return;
+    }
+
+    auto [ubo_ptr, ubo_offset, ubo_inv] =
+        fulldex_battle_ubo.Map(static_cast<u32>(ubo_total), instance.UniformMinAlignment());
+    auto [vtx_ptr, vtx_offset, vtx_inv] =
+        vertex_buffer.Map(static_cast<u32>(vtx_total), 16);
+
+    const f32 buf_w = static_cast<f32>(layout.width);
+    const f32 buf_h = static_cast<f32>(layout.height);
+    u32 valid_count = 0;
+
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+        const auto& pc = pieces[i];
+        const f32 x = static_cast<f32>(pc.to[0]);
+        const f32 y = static_cast<f32>(pc.to[1]);
+        const f32 w = static_cast<f32>(pc.to[2]);
+        const f32 h = static_cast<f32>(pc.to[3]);
+        if (w <= 0.f || h <= 0.f) {
+            continue;
+        }
+        const f32 x0 = (x / buf_w) * 2.0f - 1.0f;
+        const f32 x1 = ((x + w) / buf_w) * 2.0f - 1.0f;
+        const f32 y0 = (y / buf_h) * 2.0f - 1.0f;
+        const f32 y1 = ((y + h) / buf_h) * 2.0f - 1.0f;
+
+        const std::array<ScreenRectVertex, 4> verts = {{
+            ScreenRectVertex(x0, y0, 0.0f, 0.0f),
+            ScreenRectVertex(x1, y0, w, 0.0f),
+            ScreenRectVertex(x0, y1, 0.0f, h),
+            ScreenRectVertex(x1, y1, w, h),
+        }};
+        std::memcpy(vtx_ptr + static_cast<std::size_t>(valid_count) * sizeof(verts), verts.data(),
+                    sizeof(verts));
+
+        FullDexBattleUBO ubo{};
+        ubo.bot_tc = {bot.texcoords.left, bot.texcoords.top, bot.texcoords.right,
+                      bot.texcoords.bottom};
+        ubo.p = pc.p;
+        std::memcpy(ubo_ptr + static_cast<std::size_t>(valid_count) * stride, &ubo, sizeof(ubo));
+        valid_count++;
+    }
+
+    fulldex_battle_ubo.Commit(valid_count * stride);
+    vertex_buffer.Commit(valid_count * static_cast<u32>(sizeof(ScreenRectVertex)) * 4);
+    if (valid_count == 0) {
+        return;
+    }
+
+    const auto battle_set = fulldex_battle_heap.Commit();
+    update_queue.AddImageSampler(battle_set, 0, 0, bot.image_view, present_samplers[0]);
+    update_queue.AddBuffer(battle_set, 1, fulldex_battle_ubo.Handle(), 0,
+                           sizeof(FullDexBattleUBO), vk::DescriptorType::eUniformBufferDynamic);
+
+    scheduler.Record([this, vtx_offset = vtx_offset, ubo_offset = ubo_offset, stride, battle_set,
+                      count = valid_count](vk::CommandBuffer cmdbuf) {
+        const vk::PipelineLayout b_layout{*fulldex_battle_pipeline_layout};
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, fulldex_battle_pipeline);
+        cmdbuf.bindVertexBuffers(0, vertex_buffer.Handle(), {0});
+        const u32 base_vertex = static_cast<u32>(vtx_offset) / sizeof(ScreenRectVertex);
+        for (u32 i = 0; i < count; ++i) {
+            const u32 dyn_offset = static_cast<u32>(ubo_offset) + i * stride;
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, b_layout, 0, battle_set,
+                                      {dyn_offset});
+            cmdbuf.draw(4, 1, base_vertex + i * 4, 0);
+        }
+    });
 }
 
 void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {

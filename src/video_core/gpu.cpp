@@ -11,6 +11,7 @@
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/loader/loader.h"
 #include "video_core/debug_utils/debug_utils.h"
+#include "video_core/fulldex_wide.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_debugger.h"
 #include "video_core/gpu_impl.h"
@@ -572,6 +573,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
 
     // Present renderered frame.
     impl->renderer->SwapBuffers();
+    FullDexWide::Tick(); // FullDex: ease battle zoom one step per frame
 
     // Reschedule recurrent event
     impl->timing.ScheduleEvent(FRAME_TICKS - cycles_late, impl->vblank_event);

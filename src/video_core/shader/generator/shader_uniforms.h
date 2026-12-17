@@ -82,12 +82,13 @@ struct VSUniformData {
     };
     u32 freecam_skip_2d{1};
 #endif
+    alignas(16) Common::Vec4f fd_wide{1.f, 1.f, 1.f, 0.f}; // FullDex: video_core/fulldex_wide.h scales
 };
 #ifdef ENABLE_FREECAM
-static_assert(sizeof(VSUniformData) == 112,
+static_assert(sizeof(VSUniformData) == 128,
               "The size of the VSUniformData does not match the structure in the shader");
 #else
-static_assert(sizeof(VSUniformData) == 32,
+static_assert(sizeof(VSUniformData) == 48,
               "The size of the VSUniformData does not match the structure in the shader");
 #endif
 static_assert(sizeof(VSUniformData) < 16384,

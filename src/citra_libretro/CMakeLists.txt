@@ -7,6 +7,10 @@ set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${PROJECT_SOURCE_DIR}/CMakeModules)
 add_library(citra_libretro_common OBJECT
         emu_window/libretro_window.cpp
         emu_window/libretro_window.h
+        fulldex_3ds/battle.h
+        fulldex_3ds/battle_look.h
+        fulldex_3ds/scene3ds.h
+        fulldex_3ds/usum_scene.h
         input/input_factory.cpp
         input/input_factory.h
         input/mouse_tracker.cpp

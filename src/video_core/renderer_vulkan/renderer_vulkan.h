@@ -114,6 +114,7 @@ private:
     void ApplySecondLayerOpacity(float alpha);
 
     void DrawCursor(const Layout::FramebufferLayout& layout);
+    void DrawFullDexBattlePieces(const Layout::FramebufferLayout& layout);
 
     void LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffer, ScreenInfo& screen_info,
                             bool right_eye);
@@ -151,6 +152,13 @@ private:
     vk::ShaderModule cursor_fragment_shader{};
     vk::Pipeline cursor_pipeline{};
     vk::UniquePipelineLayout cursor_pipeline_layout{};
+
+    DescriptorHeap fulldex_battle_heap;
+    StreamBuffer fulldex_battle_ubo;
+    vk::ShaderModule fulldex_battle_vert_shader{};
+    vk::ShaderModule fulldex_battle_frag_shader{};
+    vk::UniquePipelineLayout fulldex_battle_pipeline_layout{};
+    vk::Pipeline fulldex_battle_pipeline{};
     bool isSecondaryWindow;
     bool secondaryWindowEnabled;
     bool screenRendered;

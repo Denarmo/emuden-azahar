@@ -70,6 +70,7 @@ private:
     void ResetSecondLayerOpacity();
     void DrawBottomScreen(const Layout::FramebufferLayout& layout,
                           const Common::Rectangle<u32>& bottom_screen);
+    void DrawFullDexBattlePieces(const Layout::FramebufferLayout& layout, bool flipped);
     void DrawTopScreen(const Layout::FramebufferLayout& layout,
                        const Common::Rectangle<u32>& top_screen);
     void DrawSingleScreen(const ScreenInfo& screen_info, float x, float y, float w, float h,
@@ -114,6 +115,14 @@ private:
 
     FrameDumperOpenGL frame_dumper;
     GLsync previous_game_frame_fence{};
+
+    OGLProgram fulldex_battle_shader;
+    OGLVertexArray fulldex_battle_vao;
+    OGLBuffer fulldex_battle_vbo;
+    bool fulldex_battle_initialized = false;
+    GLint fulldex_u_bot_tex = -1;
+    GLint fulldex_u_bot_tc = -1;
+    GLint fulldex_u_p4 = -1;
 };
 
 } // namespace OpenGL

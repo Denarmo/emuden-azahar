@@ -22,7 +22,11 @@ struct CoreSettings {
 
     bool fulldex_single_active = false;
 
-    int fulldex_override_mode = 0; // 0 = Auto, 1 = TopOnly, 2 = BottomOnly
+    int fulldex_override_mode = 0; // 0 = Auto (FullDex), 1 = Corner Peek, 2 = Bottom Only
+
+    bool fulldex_widescreen = true;
+
+    int fulldex_battle_zoom = 0; // 0 = off, 1 = 1.25x, 2 = 1.5x
 
     float analog_deadzone = 1.f;
 

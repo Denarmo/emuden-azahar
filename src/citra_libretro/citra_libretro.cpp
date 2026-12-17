@@ -377,7 +377,8 @@ void retro_run() {
             if (!screen_swap_button_state && screen_swap_btn) {
                 LibRetro::settings.fulldex_override_mode =
                     (LibRetro::settings.fulldex_override_mode + 1) % 3;
-                emu_instance->emu_window->ApplyFulldexSingleLayout(true);
+                emu_instance->emu_window->TickFulldexSingleLayout(
+                    Core::System::GetInstance().GPU().LastFrameDrawCalls());
             }
         } else {
             if (LibRetro::settings.swap_screen_mode == "Toggle") {
@@ -562,10 +563,15 @@ static bool do_load_game() {
         const bool prev_fulldex = LibRetro::settings.fulldex_single_active;
         LibRetro::settings.loaded_program_id = program_id;
         LibRetro::ParseCoreOptions();
-        if (LibRetro::settings.fulldex_single_active != prev_fulldex && emu_instance &&
-            emu_instance->emu_window) {
-            emu_instance->emu_window->UpdateLayout();
+        if (emu_instance && emu_instance->emu_window) {
+            if (LibRetro::settings.fulldex_single_active != prev_fulldex) {
+                emu_instance->emu_window->UpdateLayout();
+            } else if (LibRetro::settings.fulldex_single_active) {
+                emu_instance->emu_window->InitFulldex3ds(program_id);
+            }
         }
+    } else if (LibRetro::settings.fulldex_single_active && emu_instance && emu_instance->emu_window) {
+        emu_instance->emu_window->InitFulldex3ds(program_id);
     }
     Core::System::GetInstance().GPU().ApplyPerProgramSettings(program_id);
 
@@ -913,6 +919,9 @@ void retro_unload_game() {
     LibRetro::settings.fulldex_single_active = false;
     LibRetro::settings.fulldex_override_mode = 0;
     if (emu_instance) {
+        if (emu_instance->emu_window) {
+            emu_instance->emu_window->ResetFulldex3ds();
+        }
         emu_instance->game_loaded = false;
     }
 }

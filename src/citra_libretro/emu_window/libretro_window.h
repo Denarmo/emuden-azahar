@@ -5,7 +5,11 @@
 #pragma once
 
 #include <memory>
+#include <span>
 #include <utility>
+#include <vector>
+#include "citra_libretro/fulldex_3ds/battle.h"
+#include "citra_libretro/fulldex_3ds/scene3ds.h"
 #include "citra_libretro/input/mouse_tracker.h"
 #include "core/frontend/emu_window.h"
 
@@ -42,11 +46,19 @@ public:
     /// Prepares the window for rendering
     void UpdateLayout();
 
+    /// Initializes or resets authentic FullDex 3DS single-screen state for the running title.
+    void InitFulldex3ds(u64 program_id);
+    void ResetFulldex3ds();
+
     /// Updates overlapping 1-screen FullDex layout inside the current framebuffer without resizing.
     void ApplyFulldexSingleLayout(bool force = false);
 
-    /// Switches between 3D gameplay overlay and 2D menu split based on per-frame 3D draw activity.
+    /// Advances FullDex 3DS scene/CRO/battle-button state machine on each completed frame.
     void TickFulldexSingleLayout(u32 last_frame_draw_calls);
+
+    std::span<const VideoCore::FullDexBattlePiece> GetFullDexBattlePieces() const override {
+        return fulldex_battle_pieces;
+    }
 
     /// States whether a frame has been submitted. Resets after call.
     bool HasSubmittedFrame();
@@ -89,9 +101,34 @@ private:
 
     bool enableEmulatedPointer = false;
 
+    enum class FulldexDisplayMode {
+        TopFull = 0,
+        BattleButtons = 1,
+        CenteredMenuOverlay = 2,
+        MenuSplit = 3,
+        CornerPeek = 4,
+        BottomOnly = 5,
+    };
+
     int fulldex_zero_3d_streak = 0;
-    bool fulldex_menu_mode = false;
+    int fulldex_bottom_zero_streak = 0;
+    FulldexDisplayMode fulldex_display_mode = FulldexDisplayMode::TopFull;
     int last_fulldex_state = -1;
+
+    u64 fulldex_program_id = 0;
+    int fulldex_scene_wait = 0;
+    bool fulldex_x_menu_open = false;
+    bool fulldex_prev_x = false;
+    bool fulldex_prev_b = false;
+    bool fulldex_prev_a = false;
+    bool fulldex_prev_touch = false;
+    bool fulldex_battle_touch_down = false;
+    float fulldex_sent_wide = -1.0f;
+    float fulldex_sent_zoom = -1.0f;
+    Scene3ds::Watch fulldex_scene;
+    Battle::Tracker fulldex_battle;
+    std::vector<VideoCore::FullDexBattlePiece> fulldex_battle_pieces;
+    std::vector<Look::Button> fulldex_battle_buttons;
 
     bool last_views_active = false;
     int last_views_w = 0;

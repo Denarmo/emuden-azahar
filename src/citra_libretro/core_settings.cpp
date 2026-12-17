@@ -76,6 +76,8 @@ static constexpr const char* large_screen_proportion =
     citra_setting(BaseKeys::large_screen_proportion);
 static constexpr const char* render_3d = citra_setting(BaseKeys::render_3d);
 static constexpr const char* factor_3d = citra_setting(BaseKeys::factor_3d);
+static constexpr const char* fulldex_widescreen = "citra_fulldex_widescreen";
+static constexpr const char* fulldex_battle_zoom = "citra_fulldex_battle_zoom";
 } // namespace layout
 
 namespace storage {
@@ -608,6 +610,35 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
             { nullptr, nullptr }
         },
         "0"
+    },
+    {
+        config::layout::fulldex_widescreen,
+        "FullDex Widescreen World",
+        "FullDex Widescreen",
+        "Render supported Pokemon 3DS games in true 16:9 widescreen while keeping 2D HUD unstretched.",
+        nullptr,
+        config::category::layout,
+        {
+            { config::enabled, "Enabled" },
+            { config::disabled, "Disabled" },
+            { nullptr, nullptr }
+        },
+        config::enabled
+    },
+    {
+        config::layout::fulldex_battle_zoom,
+        "FullDex Battle Zoom",
+        "FullDex Battle Zoom",
+        "Pull the 3D battle camera back on single-screen FullDex layouts.",
+        nullptr,
+        config::category::layout,
+        {
+            { "off", "Off" },
+            { "1.25x", "1.25x" },
+            { "1.5x", "1.5x" },
+            { nullptr, nullptr }
+        },
+        "off"
     },
 
     // Storage Category
@@ -1147,6 +1178,19 @@ static void ParseLayoutOptions(void) {
     auto large_screen_proportion =
         LibRetro::FetchVariable(config::layout::large_screen_proportion, "4.00");
     Settings::values.large_screen_proportion = std::stof(large_screen_proportion);
+
+    LibRetro::settings.fulldex_widescreen =
+        LibRetro::FetchVariable(config::layout::fulldex_widescreen, config::enabled) ==
+        config::enabled;
+
+    const auto zoom_var = LibRetro::FetchVariable(config::layout::fulldex_battle_zoom, "off");
+    if (zoom_var == "1.5x") {
+        LibRetro::settings.fulldex_battle_zoom = 2;
+    } else if (zoom_var == "1.25x") {
+        LibRetro::settings.fulldex_battle_zoom = 1;
+    } else {
+        LibRetro::settings.fulldex_battle_zoom = 0;
+    }
 }
 
 static void ParseStorageOptions(void) {

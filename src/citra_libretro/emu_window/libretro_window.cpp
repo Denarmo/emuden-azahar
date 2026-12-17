@@ -2,6 +2,10 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
+#include <cmath>
+#include <fmt/format.h>
+
 #ifdef ENABLE_OPENGL
 #include <glad/glad.h>
 #endif
@@ -14,9 +18,15 @@
 #include "citra_libretro/input/input_factory.h"
 #include "common/settings.h"
 #include "core/3ds.h"
+#include "core/core.h"
+#include "core/hle/kernel/kernel.h"
+#include "core/hle/kernel/process.h"
+#include "core/memory.h"
 #ifdef ENABLE_OPENGL
 #include "video_core/renderer_opengl/gl_state.h"
 #endif
+#include "video_core/fulldex_sights.h"
+#include "video_core/fulldex_wide.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_software/renderer_software.h"
 
@@ -76,7 +86,7 @@ void EmuWindow_LibRetro::SwapBuffers() {
 #ifdef ENABLE_OPENGL
         auto current_state = OpenGL::OpenGLState::GetCurState();
         ResetGLState();
-        if (enableEmulatedPointer && tracker) {
+        if (enableEmulatedPointer && tracker && GetFramebufferLayout().bottom_screen_enabled) {
             tracker->Render(width, height);
         }
         LibRetro::UploadVideoFrame(RETRO_HW_FRAME_BUFFER_VALID, static_cast<unsigned>(width),
@@ -216,24 +226,35 @@ void EmuWindow_LibRetro::PollEvents() {
 
     // TODO: Poll for right click for motion emu
 
-    if (LibRetro::settings.fulldex_single_active && LibRetro::settings.fulldex_override_mode == 1 &&
-        LibRetro::settings.enable_touch_touchscreen &&
-        LibRetro::CheckInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) &&
-        width > 0 && height > 0) {
-        const auto pointerX =
-            LibRetro::CheckInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
-        const auto pointerY =
-            LibRetro::CheckInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
-        const int newX = static_cast<int>((pointerX + 0x7fff) / static_cast<float>(0x7fff * 2) * width);
-        const int newY =
-            static_cast<int>((pointerY + 0x7fff) / static_cast<float>(0x7fff * 2) * height);
-        if (newX >= width * 60 / 100 && newY >= height * 60 / 100) {
-            LibRetro::settings.fulldex_override_mode = 0;
-            ApplyFulldexSingleLayout(true);
+    if (LibRetro::settings.fulldex_single_active && !fulldex_battle_buttons.empty() &&
+        LibRetro::settings.enable_touch_touchscreen && width > 0 && height > 0) {
+        const bool pressed =
+            !!LibRetro::CheckInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);
+        if (pressed) {
+            const auto pointerX =
+                LibRetro::CheckInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
+            const auto pointerY =
+                LibRetro::CheckInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
+            const float px = (pointerX + 0x7fff) / static_cast<float>(0x7fff * 2) * width;
+            const float py = (pointerY + 0x7fff) / static_cast<float>(0x7fff * 2) * height;
+            float bx = 0.0f;
+            float by = 0.0f;
+            if (Battle::Touched(fulldex_battle_buttons, px, py, bx, by)) {
+                TouchPressedNormalized(bx / 320.0f, by / 240.0f);
+                fulldex_battle_touch_down = true;
+                return;
+            }
+        } else if (fulldex_battle_touch_down) {
+            TouchReleased();
+            fulldex_battle_touch_down = false;
+            return;
         }
+    } else if (fulldex_battle_touch_down) {
+        TouchReleased();
+        fulldex_battle_touch_down = false;
     }
 
-    if (enableEmulatedPointer && tracker) {
+    if (enableEmulatedPointer && tracker && GetFramebufferLayout().bottom_screen_enabled) {
         tracker->Update(width, height, GetFramebufferLayout());
 
         if (tracker->IsPressed()) {
@@ -249,6 +270,9 @@ void EmuWindow_LibRetro::PollEvents() {
             hasTouched = false;
             TouchReleased();
         }
+    } else if (hasTouched) {
+        hasTouched = false;
+        TouchReleased();
     }
 }
 
@@ -269,8 +293,8 @@ LayoutGeometry ComputeLayoutGeometry() {
 
     float scaling = Settings::values.resolution_factor.GetValue();
     if (LibRetro::settings.fulldex_single_active) {
-        baseX = static_cast<unsigned>(Core::kScreenTopWidth * scaling);
         baseY = static_cast<unsigned>(Core::kScreenTopHeight * scaling);
+        baseX = (static_cast<unsigned>(std::lround(baseY * 16.0 / 9.0)) + 1u) & ~1u;
         return {baseX, baseY, true};
     }
 
@@ -326,12 +350,72 @@ LayoutGeometry ComputeLayoutGeometry() {
     return {baseX, baseY, emulated_pointer};
 }
 
+void EmuWindow_LibRetro::InitFulldex3ds(u64 program_id) {
+    if (fulldex_program_id == program_id && program_id != 0) {
+        return;
+    }
+    fulldex_program_id = program_id;
+    fulldex_scene = {};
+    fulldex_scene.game = Scene3ds::GameOf(program_id);
+    fulldex_battle = {};
+    const std::string id_hex = fmt::format("{:016X}", program_id);
+    fulldex_battle.game = Battle::GameOf(id_hex);
+    fulldex_battle_pieces.clear();
+    fulldex_battle_buttons.clear();
+    fulldex_zero_3d_streak = 0;
+    fulldex_bottom_zero_streak = 0;
+    fulldex_scene_wait = 0;
+    fulldex_x_menu_open = false;
+    fulldex_prev_x = false;
+    fulldex_prev_b = false;
+    fulldex_prev_a = false;
+    fulldex_prev_touch = false;
+    fulldex_sent_wide = -1.0f;
+    fulldex_sent_zoom = -1.0f;
+    last_fulldex_state = -1;
+    fulldex_display_mode = FulldexDisplayMode::TopFull;
+
+    if (LibRetro::IsFulldexPokemon3dsTitle(program_id) || Battle::Knows(id_hex)) {
+        std::array<uint64_t, Battle::M_COUNT> hashes{};
+        std::array<uint32_t, Battle::M_COUNT * 2> sizes{};
+        const auto* markers = Battle::Markers();
+        for (int i = 0; i < Battle::M_COUNT; ++i) {
+            hashes[i] = markers[i].hash;
+            sizes[i * 2] = markers[i].w;
+            sizes[i * 2 + 1] = markers[i].h;
+        }
+        FullDexSights::Watch(hashes.data(), sizes.data(), Battle::M_COUNT);
+    } else {
+        FullDexSights::Watch(nullptr, nullptr, 0);
+    }
+    FullDexWide::battle.store(false, std::memory_order_relaxed);
+    FullDexWide::Set(1.0f, 1.0f);
+}
+
+void EmuWindow_LibRetro::ResetFulldex3ds() {
+    fulldex_program_id = 0;
+    fulldex_scene = {};
+    fulldex_battle = {};
+    fulldex_battle_pieces.clear();
+    fulldex_battle_buttons.clear();
+    fulldex_x_menu_open = false;
+    fulldex_sent_wide = -1.0f;
+    fulldex_sent_zoom = -1.0f;
+    last_fulldex_state = -1;
+    if (fulldex_battle_touch_down) {
+        TouchReleased();
+        fulldex_battle_touch_down = false;
+    }
+    FullDexSights::Watch(nullptr, nullptr, 0);
+    FullDexWide::battle.store(false, std::memory_order_relaxed);
+    FullDexWide::Set(1.0f, 1.0f);
+}
+
 void EmuWindow_LibRetro::ApplyFulldexSingleLayout(bool force) {
     if (width <= 0 || height <= 0) {
         return;
     }
-    const int ovr = LibRetro::settings.fulldex_override_mode;
-    const int state_key = (ovr << 2) | (fulldex_menu_mode ? 1 : 0);
+    const int state_key = static_cast<int>(fulldex_display_mode);
     if (!force && state_key == last_fulldex_state) {
         return;
     }
@@ -346,25 +430,31 @@ void EmuWindow_LibRetro::ApplyFulldexSingleLayout(bool force) {
     layout.render_3d_mode = get3DMode();
     layout.top_opacity = 1.0f;
 
-    if (ovr == 1) { // TopOnly
+    switch (fulldex_display_mode) {
+    case FulldexDisplayMode::TopFull:
+    case FulldexDisplayMode::BattleButtons:
         layout.top_screen_enabled = true;
         layout.top_screen = {0, 0, W, H};
         layout.bottom_screen_enabled = false;
         layout.bottom_screen = {0, 0, 0, 0};
         layout.bottom_opacity = 0.0f;
-    } else if (ovr == 2) { // BottomOnly
-        layout.top_screen_enabled = false;
-        layout.top_screen = {0, 0, 0, 0};
-        const u32 bh = H;
+        break;
+    case FulldexDisplayMode::CenteredMenuOverlay: {
+        const u32 bh = std::max<u32>(48, (H * 82) / 100);
         const u32 bw = std::min(W, (bh * 4) / 3);
         const u32 bx = (W - bw) / 2;
+        const u32 by = (H - bh) / 2;
+        layout.top_screen_enabled = true;
+        layout.top_screen = {0, 0, W, H};
         layout.bottom_screen_enabled = true;
-        layout.bottom_screen = {bx, 0, bx + bw, bh};
-        layout.bottom_opacity = 1.0f;
-    } else if (fulldex_menu_mode) { // 2D menu split (Title, Bag, Party, PC Box, Save, Naming)
-        const u32 pad = std::max<u32>(2, H / 48);
-        u32 bw = (W * 56) / 100;
-        const u32 bh = std::min(H - pad * 2, (bw * 3) / 4);
+        layout.bottom_screen = {bx, by, bx + bw, by + bh};
+        layout.bottom_opacity = 0.96f;
+        break;
+    }
+    case FulldexDisplayMode::MenuSplit: {
+        const u32 pad = std::max<u32>(4, H / 36);
+        u32 bw = (W * 54) / 100;
+        u32 bh = std::min(H - pad * 2, (bw * 3) / 4);
         bw = (bh * 4) / 3;
         const u32 bx = W - bw - pad;
         const u32 by = (H - bh) / 2;
@@ -380,7 +470,9 @@ void EmuWindow_LibRetro::ApplyFulldexSingleLayout(bool force) {
         layout.bottom_screen_enabled = true;
         layout.bottom_screen = {bx, by, bx + bw, by + bh};
         layout.bottom_opacity = 1.0f;
-    } else { // 3D Overworld / Battle: fullscreen top + docked bottom-right touch PiP
+        break;
+    }
+    case FulldexDisplayMode::CornerPeek: {
         const u32 pad = std::max<u32>(2, H / 48);
         const u32 bh = std::max<u32>(24, (H * 36) / 100);
         const u32 bw = std::min(W - pad * 2, (bh * 4) / 3);
@@ -392,6 +484,19 @@ void EmuWindow_LibRetro::ApplyFulldexSingleLayout(bool force) {
         layout.bottom_screen_enabled = true;
         layout.bottom_screen = {bx, by, bx + bw, by + bh};
         layout.bottom_opacity = 0.92f;
+        break;
+    }
+    case FulldexDisplayMode::BottomOnly: {
+        layout.top_screen_enabled = false;
+        layout.top_screen = {0, 0, 0, 0};
+        const u32 bh = H;
+        const u32 bw = std::min(W, (bh * 4) / 3);
+        const u32 bx = (W - bw) / 2;
+        layout.bottom_screen_enabled = true;
+        layout.bottom_screen = {bx, 0, bx + bw, bh};
+        layout.bottom_opacity = 1.0f;
+        break;
+    }
     }
 
     NotifyFramebufferLayoutChanged(layout);
@@ -402,13 +507,161 @@ void EmuWindow_LibRetro::TickFulldexSingleLayout(u32 last_frame_draw_calls) {
     if (!LibRetro::settings.fulldex_single_active) {
         return;
     }
+
+    if (fulldex_program_id != LibRetro::settings.loaded_program_id &&
+        LibRetro::settings.loaded_program_id != 0) {
+        InitFulldex3ds(LibRetro::settings.loaded_program_id);
+    }
+
+    auto read_guest = [](uint32_t address, void* out, uint32_t n) -> bool {
+        auto& system = Core::System::GetInstance();
+        if (!system.IsPoweredOn() || out == nullptr || n == 0) {
+            return false;
+        }
+        auto process = system.Kernel().GetCurrentProcess();
+        if (!process) {
+            return false;
+        }
+        auto& memory = system.Memory();
+        for (uint64_t at = address & ~0xFFFull; at < static_cast<uint64_t>(address) + n;
+             at += 0x1000) {
+            if (at > 0xFFFFFFFFull ||
+                !memory.IsValidVirtualAddress(*process, static_cast<uint32_t>(at))) {
+                return false;
+            }
+        }
+        memory.ReadBlock(*process, address, out, n);
+        return true;
+    };
+
+    if (--fulldex_scene_wait <= 0) {
+        fulldex_scene_wait = 10;
+        fulldex_scene.Update(read_guest);
+    }
+
+    const bool in_battle = fulldex_scene.battle;
+    const bool in_field =
+        fulldex_scene.HasModule("DllField") || fulldex_scene.HasModule("Field");
+    FullDexWide::battle.store(in_battle, std::memory_order_relaxed);
+
+    const bool a_now = !!LibRetro::CheckInput(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A);
+    const bool b_now = !!LibRetro::CheckInput(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B);
+    const bool x_now = !!LibRetro::CheckInput(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X);
+    const bool touch_now =
+        !!LibRetro::CheckInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);
+    const bool a_edge = a_now && !fulldex_prev_a;
+    const bool b_edge = b_now && !fulldex_prev_b;
+    const bool x_edge = x_now && !fulldex_prev_x;
+    const bool touch_edge = touch_now && !fulldex_prev_touch;
+    fulldex_prev_a = a_now;
+    fulldex_prev_b = b_now;
+    fulldex_prev_x = x_now;
+    fulldex_prev_touch = touch_now;
+
+    uint64_t seen_last[Battle::M_COUNT]{};
+    uint32_t seen_times[Battle::M_COUNT]{};
+    const uint64_t now = FullDexSights::Seen(seen_last, seen_times, Battle::M_COUNT);
+    const uint32_t bcount = FullDexSights::BottomCount();
+    FullDexSights::Tick();
+
+    if (bcount == 0) {
+        fulldex_bottom_zero_streak++;
+    } else {
+        fulldex_bottom_zero_streak = 0;
+    }
+
+    if (fulldex_battle.game == Battle::G_ORAS || fulldex_battle.game == Battle::G_XY) {
+        const Battle::Frame fr{now, seen_last, seen_times, bcount, a_edge || touch_edge, b_edge};
+        fulldex_battle.Update(fr);
+    }
+
+    if (in_battle) {
+        fulldex_x_menu_open = false;
+    } else if (in_field) {
+        if (x_edge) {
+            fulldex_x_menu_open = !fulldex_x_menu_open;
+        } else if (b_edge && fulldex_x_menu_open) {
+            fulldex_x_menu_open = false;
+        }
+    }
+
     if (last_frame_draw_calls > 0) {
         fulldex_zero_3d_streak = 0;
-        fulldex_menu_mode = false;
-    } else if (++fulldex_zero_3d_streak >= 10) {
-        fulldex_menu_mode = true;
+    } else {
+        fulldex_zero_3d_streak++;
     }
+
+    const int ovr = LibRetro::settings.fulldex_override_mode;
+    FulldexDisplayMode mode = FulldexDisplayMode::TopFull;
+    if (ovr == 1) {
+        mode = FulldexDisplayMode::CornerPeek;
+    } else if (ovr == 2) {
+        mode = FulldexDisplayMode::BottomOnly;
+    } else if (in_battle) {
+        if (fulldex_battle.game == Battle::G_ORAS || fulldex_battle.game == Battle::G_XY) {
+            if (fulldex_battle.show == Battle::BUTTONS) {
+                mode = FulldexDisplayMode::BattleButtons;
+            } else if (fulldex_battle.show == Battle::HIDE ||
+                       (!fulldex_battle.menuSeen && bcount <= Battle::IDLE_TEXTURES)) {
+                mode = FulldexDisplayMode::TopFull;
+            } else {
+                mode = FulldexDisplayMode::MenuSplit;
+            }
+        } else {
+            mode = (fulldex_bottom_zero_streak >= 10) ? FulldexDisplayMode::TopFull
+                                                      : FulldexDisplayMode::MenuSplit;
+        }
+    } else if (in_field) {
+        mode = fulldex_x_menu_open ? FulldexDisplayMode::CenteredMenuOverlay
+                                   : FulldexDisplayMode::TopFull;
+    } else {
+        if (fulldex_scene.known && fulldex_bottom_zero_streak >= 20) {
+            mode = FulldexDisplayMode::TopFull;
+        } else if (fulldex_scene.known || fulldex_zero_3d_streak >= 10) {
+            mode = FulldexDisplayMode::MenuSplit;
+        } else {
+            mode = FulldexDisplayMode::TopFull;
+        }
+    }
+
+    fulldex_battle_pieces.clear();
+    fulldex_battle_buttons.clear();
+    if (mode == FulldexDisplayMode::BattleButtons && width > 0 && height > 0) {
+        const float area[4] = {0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)};
+        std::vector<Look::Piece> raw_pieces;
+        Battle::Layout(fulldex_battle, area, 100.0f, raw_pieces, fulldex_battle_buttons);
+        fulldex_battle_pieces.reserve(raw_pieces.size());
+        for (const auto& rp : raw_pieces) {
+            VideoCore::FullDexBattlePiece dst{};
+            std::copy_n(rp.to, 4, dst.to);
+            dst.p = rp.p;
+            dst.saved = rp.saved;
+            fulldex_battle_pieces.push_back(dst);
+        }
+    }
+
+    fulldex_display_mode = mode;
     ApplyFulldexSingleLayout(false);
+
+    const bool top_wide =
+        LibRetro::settings.fulldex_widescreen && height > 0 &&
+        (mode == FulldexDisplayMode::TopFull || mode == FulldexDisplayMode::BattleButtons ||
+         mode == FulldexDisplayMode::CornerPeek || mode == FulldexDisplayMode::CenteredMenuOverlay);
+    static constexpr float kZoomSteps[3] = {1.0f, 1.25f, 1.5f};
+    const float widen =
+        top_wide ? std::max(1.0f, (static_cast<float>(width) / static_cast<float>(height)) /
+                                      (400.0f / 240.0f))
+                 : 1.0f;
+    const float zoom =
+        (in_battle && widen > 1.01f)
+            ? kZoomSteps[std::clamp(LibRetro::settings.fulldex_battle_zoom, 0, 2)]
+            : 1.0f;
+    if (std::fabs(widen - fulldex_sent_wide) > 0.001f ||
+        std::fabs(zoom - fulldex_sent_zoom) > 0.001f) {
+        FullDexWide::Set(widen, zoom);
+        fulldex_sent_wide = widen;
+        fulldex_sent_zoom = zoom;
+    }
 }
 
 void EmuWindow_LibRetro::UpdateLayout() {
@@ -434,11 +687,20 @@ void EmuWindow_LibRetro::UpdateLayout() {
     height = baseY;
 
     if (LibRetro::settings.fulldex_single_active) {
+        if (LibRetro::settings.loaded_program_id != 0) {
+            InitFulldex3ds(LibRetro::settings.loaded_program_id);
+        }
         fulldex_zero_3d_streak = 0;
-        fulldex_menu_mode = false;
+        fulldex_bottom_zero_streak = 0;
+        fulldex_display_mode =
+            (LibRetro::settings.fulldex_override_mode == 1)
+                ? FulldexDisplayMode::CornerPeek
+                : (LibRetro::settings.fulldex_override_mode == 2 ? FulldexDisplayMode::BottomOnly
+                                                                 : FulldexDisplayMode::TopFull);
         last_fulldex_state = -1;
         ApplyFulldexSingleLayout(true);
     } else {
+        ResetFulldex3ds();
         UpdateCurrentFramebufferLayout(baseX, baseY);
     }
     SyncVideoViews(true);
@@ -528,7 +790,7 @@ void EmuWindow_LibRetro::DestroyContext() {
 }
 
 Frontend::EmuWindow::CursorInfo EmuWindow_LibRetro::GetCursorInfo() const {
-    if (enableEmulatedPointer && tracker) {
+    if (enableEmulatedPointer && tracker && GetFramebufferLayout().bottom_screen_enabled) {
         return tracker->GetCursorInfo();
     }
     return {};

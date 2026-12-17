@@ -14,6 +14,7 @@
 #include "common/settings.h"
 #include "core/memory.h"
 #include "video_core/custom_textures/custom_tex_manager.h"
+#include "video_core/fulldex_sights.h"
 #include "video_core/pica/regs_external.h"
 #include "video_core/pica/regs_internal.h"
 #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
@@ -563,6 +564,10 @@ template <class T>
 typename T::Surface& RasterizerCache<T>::GetTextureSurface(
     const Pica::TexturingRegs::FullTextureConfig& config) {
     const auto info = Pica::Texture::TextureInfo::FromPicaRegister(config.config, config.format);
+    if (FullDexSights::active.load(std::memory_order_relaxed) && info.physical_address != 0) {
+        FullDexSights::Saw(memory, info.physical_address, info.width, info.height,
+                           static_cast<u32>(info.format));
+    }
     const u32 max_level = MipLevels(info.width, info.height, config.config.lod.max_level) - 1;
     const SurfaceId surface_id = GetTextureSurface(info, max_level);
     return slot_surfaces[surface_id];
@@ -725,6 +730,8 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
     const s32 framebuffer_width = config.GetWidth();
     const s32 framebuffer_height = config.GetHeight();
     const auto viewport_rect = regs.rasterizer.GetViewportRect();
+    FullDexSights::on_bottom.store(std::abs(viewport_rect.top - viewport_rect.bottom) == 320,
+                                   std::memory_order_relaxed);
     const Common::Rectangle<u32> viewport_clamped = {
         static_cast<u32>(std::clamp(viewport_rect.left, 0, framebuffer_width)),
         static_cast<u32>(std::clamp(viewport_rect.top, 0, framebuffer_height)),
