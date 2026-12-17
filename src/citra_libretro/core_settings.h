@@ -33,6 +33,8 @@ struct CoreSettings {
 
     float motion_sensitivity;
 
+    bool precompile_shaders = true;
+
 } extern settings;
 
 void RegisterCoreOptions(void);

@@ -60,6 +60,7 @@ static constexpr const char* use_hw_shader = citra_setting(BaseKeys::use_hw_shad
 static constexpr const char* use_shader_jit = citra_setting(BaseKeys::use_shader_jit);
 static constexpr const char* shaders_accurate_mul = citra_setting(BaseKeys::shaders_accurate_mul);
 static constexpr const char* use_disk_shader_cache = citra_setting(BaseKeys::use_disk_shader_cache);
+static constexpr const char* precompile_shaders = "citra_precompile_shaders";
 static constexpr const char* resolution_factor = citra_setting(BaseKeys::resolution_factor);
 static constexpr const char* texture_filter = citra_setting(BaseKeys::texture_filter);
 static constexpr const char* texture_sampling = citra_setting(BaseKeys::texture_sampling);
@@ -367,6 +368,20 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
         "Hardware Shader Cache",
         "Shader Cache",
         "Save compiled shaders to disk to reduce loading times on subsequent runs.",
+        nullptr,
+        config::category::graphics,
+        {
+            { config::enabled, "Enabled" },
+            { config::disabled, "Disabled" },
+            { nullptr, nullptr }
+        },
+        config::enabled
+    },
+    {
+        config::graphics::precompile_shaders,
+        "Precompile Shaders on Launch",
+        "Precompile Shaders",
+        "Precompile cached shaders and pipelines before gameplay starts to prevent Vulkan shader stutter.",
         nullptr,
         config::category::graphics,
         {
@@ -1006,6 +1021,10 @@ static void ParseGraphicsOptions(void) {
 
     Settings::values.use_disk_shader_cache =
         LibRetro::FetchVariable(config::graphics::use_disk_shader_cache, config::enabled) ==
+        config::enabled;
+
+    LibRetro::settings.precompile_shaders =
+        LibRetro::FetchVariable(config::graphics::precompile_shaders, config::enabled) ==
         config::enabled;
 
 #ifdef ANDROID

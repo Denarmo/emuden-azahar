@@ -319,7 +319,8 @@ public:
     explicit GraphicsPipeline(const Instance& instance, RenderManager& renderpass_cache,
                               const PipelineInfo& info, vk::PipelineCache pipeline_cache,
                               vk::PipelineLayout layout, std::array<Shader*, 3> stages,
-                              Common::ThreadWorker* worker);
+                              Common::ThreadWorker* worker,
+                              std::atomic<u32>* built_counter = nullptr);
     ~GraphicsPipeline();
 
     bool TryBuild(bool wait_built);
@@ -341,6 +342,7 @@ private:
 
     PipelineInfo info;
     std::array<Shader*, 3> stages;
+    std::atomic<u32>* built_counter{};
     bool is_pending{};
 };
 

@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <bitset>
+#include <chrono>
 #include <unordered_set>
 
 #include "video_core/rasterizer_interface.h"
@@ -109,6 +111,13 @@ public:
         profile.enable_accurate_mul = _accurate_mul;
     }
 
+    void SetPrecompileShaders(bool enabled) {
+        precompile_shaders = enabled;
+    }
+
+    /// Saves the driver pipeline cache asynchronously if new pipelines were compiled at runtime.
+    void FlushDriverCacheIfDirty();
+
 private:
     friend ShaderDiskCache;
 
@@ -166,6 +175,10 @@ private:
     std::size_t num_worker_threads;
     Common::ThreadWorker pipeline_workers;
     Common::ThreadWorker shader_workers;
+    Common::ThreadWorker cache_save_worker{1, "Pipeline cache saver"};
+    std::atomic<u32> pipelines_built_since_save{0};
+    std::chrono::steady_clock::time_point last_driver_cache_save{std::chrono::steady_clock::now()};
+    bool precompile_shaders{true};
     PipelineInfo current_info{};
     GraphicsPipeline* current_pipeline{};
     std::array<DescriptorHeap, NumDescriptorHeaps> descriptor_heaps;

@@ -39,6 +39,19 @@ struct retro_video_views {
 };
 #endif
 
+#ifndef RETRO_ENVIRONMENT_SET_LOADING_PROGRESS
+#define RETRO_ENVIRONMENT_SET_LOADING_PROGRESS (97 | RETRO_ENVIRONMENT_EXPERIMENTAL)
+struct retro_loading_progress {
+    bool active;
+    const char* stage;
+    const char* text;
+    uint32_t done;
+    uint32_t total;
+    bool indeterminate;
+    bool* cancel_requested;
+};
+#endif
+
 namespace LibRetro {
 
 /// May fetch a framebuffer that can be rendered into for software rendering
@@ -144,6 +157,9 @@ unsigned GetVideoViewsStatus();
 
 /// Publishes screen rectangles for multi-screen presentation.
 bool SetVideoViews(const struct retro_video_views* views);
+
+/// Reports loading/shader-precompilation progress to EmuDEN or compatible frontends.
+bool SetLoadingProgress(const struct retro_loading_progress* progress);
 
 /// Tells the frontend that we are done.
 bool Shutdown();

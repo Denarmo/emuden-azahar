@@ -2,8 +2,14 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
 #include <list>
+#include <mutex>
 #include <numeric>
+#include <thread>
 #include <vector>
 #include <math.h>
 #include <stdint.h>
@@ -21,7 +27,10 @@
 
 #include "audio_core/libretro_input.h"
 #include "audio_core/libretro_sink.h"
+#include "common/scope_exit.h"
 #include "video_core/gpu.h"
+#include "video_core/rasterizer_interface.h"
+#include "video_core/renderer_base.h"
 #ifdef ENABLE_OPENGL
 #include "video_core/renderer_opengl/renderer_opengl.h"
 #endif
@@ -67,9 +76,82 @@ public:
     bool game_loaded = false;
     bool first_run_loop = true;
     struct retro_hw_render_callback hw_render{};
+
+    std::thread precompile_thread;
+    std::atomic<bool> precompile_active{false};
+    std::atomic<bool> precompile_stop{false};
+    std::mutex precompile_mutex;
+    std::string precompile_stage;
+    std::string precompile_text;
+    uint32_t precompile_done = 0;
+    uint32_t precompile_total = 0;
+    bool precompile_indeterminate = true;
+    bool frontend_supports_loading_progress = false;
 };
 
 CitraLibRetro* emu_instance;
+
+static void StopAndJoinPrecompile() {
+    if (!emu_instance) {
+        return;
+    }
+    emu_instance->precompile_stop.store(true, std::memory_order_release);
+    if (emu_instance->precompile_thread.joinable()) {
+        emu_instance->precompile_thread.join();
+    }
+    emu_instance->precompile_active.store(false, std::memory_order_release);
+    if (emu_instance->frontend_supports_loading_progress) {
+        const retro_loading_progress done_progress{
+            false, "starting", "", 0, 0, false, nullptr,
+        };
+        LibRetro::SetLoadingProgress(&done_progress);
+    }
+}
+
+static bool ContainsCaseInsensitive(const std::string& haystack, const char* needle) {
+    std::string lower = haystack;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lower.find(needle) != std::string::npos;
+}
+
+static void MapLoadingProgress(VideoCore::LoadCallbackStage stage, std::size_t progress,
+                               std::size_t total, const std::string& name, std::string& out_stage,
+                               std::string& out_text, uint32_t& out_done, uint32_t& out_total,
+                               bool& out_indeterminate) {
+    out_done = static_cast<uint32_t>(std::min<std::size_t>(progress, 0xFFFFFFFFu));
+    out_total = static_cast<uint32_t>(std::min<std::size_t>(total, 0xFFFFFFFFu));
+    out_indeterminate = (out_total == 0);
+
+    switch (stage) {
+    case VideoCore::LoadCallbackStage::Prepare:
+        out_stage = "loading_content";
+        out_text = (ContainsCaseInsensitive(name, "rom") || ContainsCaseInsensitive(name, "game"))
+                       ? "Scanning game shaders"
+                       : "Preparing shader cache";
+        break;
+    case VideoCore::LoadCallbackStage::Preload:
+    case VideoCore::LoadCallbackStage::Decompile:
+        out_stage = "compiling_shaders";
+        out_text = "Compiling shaders";
+        break;
+    case VideoCore::LoadCallbackStage::Build:
+        if (ContainsCaseInsensitive(name, "pipeline")) {
+            out_stage = "building_pipelines";
+            out_text = "Building graphics pipelines";
+        } else {
+            out_stage = "compiling_shaders";
+            out_text = "Compiling shaders";
+        }
+        break;
+    case VideoCore::LoadCallbackStage::Complete:
+    default:
+        out_stage = "starting";
+        out_text = "Starting game";
+        out_indeterminate = false;
+        break;
+    }
+}
 
 void retro_init() {
     emu_instance = new CitraLibRetro();
@@ -95,6 +177,8 @@ void retro_init() {
 
 void retro_deinit() {
     LOG_DEBUG(Frontend, "Shutting down core...");
+    StopAndJoinPrecompile();
+    VideoCore::RasterizerInterface::SetSwitchDiskResourcesCallback(nullptr);
     if (Core::System::GetInstance().IsPoweredOn()) {
         Core::System::GetInstance().Shutdown();
     }
@@ -225,6 +309,49 @@ void retro_run() {
         LibRetro::PollInput();
         LibRetro::UploadVideoFrame(nullptr, 0, 0, 0);
         return;
+    }
+
+    if (emu_instance->precompile_active.load(std::memory_order_acquire)) {
+        LibRetro::PollInput();
+        std::string stage;
+        std::string text;
+        uint32_t done = 0;
+        uint32_t total = 0;
+        bool indeterminate = true;
+        {
+            std::lock_guard lock(emu_instance->precompile_mutex);
+            stage = emu_instance->precompile_stage;
+            text = emu_instance->precompile_text;
+            done = emu_instance->precompile_done;
+            total = emu_instance->precompile_total;
+            indeterminate = emu_instance->precompile_indeterminate;
+        }
+        bool cancel_requested = false;
+        const retro_loading_progress progress{
+            true,
+            stage.c_str(),
+            text.c_str(),
+            done,
+            total,
+            indeterminate,
+            &cancel_requested,
+        };
+        LibRetro::SetLoadingProgress(&progress);
+        if (cancel_requested) {
+            emu_instance->precompile_stop.store(true, std::memory_order_release);
+        }
+        LibRetro::UploadVideoFrame(nullptr, 0, 0, 0);
+        return;
+    }
+
+    if (emu_instance->precompile_thread.joinable()) {
+        emu_instance->precompile_thread.join();
+        if (emu_instance->frontend_supports_loading_progress) {
+            const retro_loading_progress done_progress{
+                false, "starting", "Starting game", 0, 0, false, nullptr,
+            };
+            LibRetro::SetLoadingProgress(&done_progress);
+        }
     }
 
     // Check to see if we actually have any config updates to process.
@@ -420,9 +547,113 @@ static bool do_load_game() {
     Core::System::GetInstance().GetAppLoader().ReadProgramId(program_id);
     Core::System::GetInstance().GPU().ApplyPerProgramSettings(program_id);
 
-    if (Settings::values.use_disk_shader_cache) {
-        Core::System::GetInstance().GPU().Renderer().Rasterizer()->LoadDefaultDiskResources(
-            false, nullptr);
+    StopAndJoinPrecompile();
+
+    if (auto* rasterizer = Core::System::GetInstance().GPU().Renderer().Rasterizer()) {
+        rasterizer->SetPrecompileShaders(LibRetro::settings.precompile_shaders);
+
+        if (Settings::values.use_disk_shader_cache.GetValue()) {
+            const retro_loading_progress probe{
+                true, "loading_content", "Preparing shader cache", 0, 0, true, nullptr,
+            };
+            emu_instance->frontend_supports_loading_progress = LibRetro::SetLoadingProgress(&probe);
+
+            VideoCore::RasterizerInterface::SetSwitchDiskResourcesCallback(
+                [](VideoCore::LoadCallbackStage stage, std::size_t progress, std::size_t total,
+                   const std::string& name) {
+                    if (!emu_instance || !emu_instance->frontend_supports_loading_progress) {
+                        return;
+                    }
+                    std::string stage_str;
+                    std::string text_str;
+                    uint32_t done = 0;
+                    uint32_t total_u32 = 0;
+                    bool indeterminate = true;
+                    MapLoadingProgress(stage, progress, total, name, stage_str, text_str, done,
+                                       total_u32, indeterminate);
+                    const retro_loading_progress msg{
+                        stage != VideoCore::LoadCallbackStage::Complete,
+                        stage_str.c_str(),
+                        text_str.c_str(),
+                        done,
+                        total_u32,
+                        indeterminate,
+                        nullptr,
+                    };
+                    LibRetro::SetLoadingProgress(&msg);
+                });
+
+            if (Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan &&
+                emu_instance->frontend_supports_loading_progress) {
+                emu_instance->precompile_stop.store(false, std::memory_order_release);
+                {
+                    std::lock_guard lock(emu_instance->precompile_mutex);
+                    emu_instance->precompile_stage = "loading_content";
+                    emu_instance->precompile_text = "Preparing shader cache";
+                    emu_instance->precompile_done = 0;
+                    emu_instance->precompile_total = 0;
+                    emu_instance->precompile_indeterminate = true;
+                }
+                emu_instance->precompile_active.store(true, std::memory_order_release);
+                emu_instance->precompile_thread = std::thread([rasterizer]() {
+                    SCOPE_EXIT({
+                        emu_instance->precompile_active.store(false, std::memory_order_release);
+                    });
+                    rasterizer->LoadDefaultDiskResources(
+                        emu_instance->precompile_stop,
+                        [](VideoCore::LoadCallbackStage stage, std::size_t progress,
+                           std::size_t total, const std::string& name) {
+                            if (!emu_instance) {
+                                return;
+                            }
+                            std::lock_guard lock(emu_instance->precompile_mutex);
+                            MapLoadingProgress(stage, progress, total, name,
+                                               emu_instance->precompile_stage,
+                                               emu_instance->precompile_text,
+                                               emu_instance->precompile_done,
+                                               emu_instance->precompile_total,
+                                               emu_instance->precompile_indeterminate);
+                        });
+                });
+            } else {
+                const VideoCore::DiskResourceLoadCallback sync_cb =
+                    [](VideoCore::LoadCallbackStage stage, std::size_t progress,
+                       std::size_t total, const std::string& name) {
+                        if (!emu_instance || !emu_instance->frontend_supports_loading_progress) {
+                            return;
+                        }
+                        std::string stage_str;
+                        std::string text_str;
+                        uint32_t done = 0;
+                        uint32_t total_u32 = 0;
+                        bool indeterminate = true;
+                        MapLoadingProgress(stage, progress, total, name, stage_str, text_str, done,
+                                           total_u32, indeterminate);
+                        bool cancel_requested = false;
+                        const retro_loading_progress msg{
+                            stage != VideoCore::LoadCallbackStage::Complete,
+                            stage_str.c_str(),
+                            text_str.c_str(),
+                            done,
+                            total_u32,
+                            indeterminate,
+                            &cancel_requested,
+                        };
+                        LibRetro::SetLoadingProgress(&msg);
+                        if (cancel_requested) {
+                            emu_instance->precompile_stop.store(true, std::memory_order_release);
+                        }
+                    };
+                emu_instance->precompile_stop.store(false, std::memory_order_release);
+                rasterizer->LoadDefaultDiskResources(emu_instance->precompile_stop, sync_cb);
+                if (emu_instance->frontend_supports_loading_progress) {
+                    const retro_loading_progress done_progress{
+                        false, "starting", "Starting game", 0, 0, false, nullptr,
+                    };
+                    LibRetro::SetLoadingProgress(&done_progress);
+                }
+            }
+        }
     }
 
     setup_memory_maps();
@@ -504,6 +735,7 @@ static void context_destroy() {
 
 void retro_reset() {
     LOG_DEBUG(Frontend, "retro_reset");
+    StopAndJoinPrecompile();
     Core::System::GetInstance().Shutdown();
     emu_instance->game_loaded = do_load_game();
     emu_instance->first_run_loop = true;
@@ -646,7 +878,12 @@ bool retro_load_game(const struct retro_game_info* info) {
 
 void retro_unload_game() {
     LOG_DEBUG(Frontend, "Unloading game...");
+    StopAndJoinPrecompile();
+    VideoCore::RasterizerInterface::SetSwitchDiskResourcesCallback(nullptr);
     Core::System::GetInstance().Shutdown();
+    if (emu_instance) {
+        emu_instance->game_loaded = false;
+    }
 }
 
 unsigned retro_get_region() {
@@ -702,6 +939,7 @@ static bool DrainAsyncOperations(Core::System& system) {
 std::optional<std::vector<u8>> savestate = {};
 
 size_t retro_serialize_size() {
+    StopAndJoinPrecompile();
     auto& system = Core::System::GetInstance();
     if (!system.IsPoweredOn())
         return 0;
@@ -732,6 +970,7 @@ bool retro_serialize(void* data, size_t size) {
 }
 
 bool retro_unserialize(const void* data, size_t size) {
+    StopAndJoinPrecompile();
     auto& system = Core::System::GetInstance();
     if (!system.IsPoweredOn())
         return false;

@@ -2,12 +2,24 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstring>
+#include <nihstro/shader_binary.h>
+
 #include "common/common_paths.h"
 #include "common/file_util.h"
 #include "common/scm_rev.h"
 #include "common/settings.h"
 #include "common/static_lru_cache.h"
 #include "common/zstd_compression.h"
+#include "core/core.h"
+#include "core/file_sys/layered_fs.h"
+#include "core/file_sys/romfs_reader.h"
+#include "core/loader/loader.h"
+#include "video_core/pica/regs_internal.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_disk_cache.h"
@@ -252,7 +264,8 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
         }
         it.value() = std::make_unique<GraphicsPipeline>(
             parent.instance, parent.renderpass_cache, info, *parent.driver_pipeline_cache,
-            *parent.pipeline_layout, parent.current_shaders, &parent.pipeline_workers);
+            *parent.pipeline_layout, parent.current_shaders, &parent.pipeline_workers,
+            &parent.pipelines_built_since_save);
     }
 
     if (known_graphic_pipelines.emplace(hash).second) {
@@ -269,11 +282,29 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
     return it.value().get();
 }
 
-void ShaderDiskCache::WaitLoadCachedPipelines() {
-    for (GraphicsPipeline* const pipeline : loaded_cached_pipelines) {
-        pipeline->WaitDone();
+void ShaderDiskCache::WaitLoadCachedPipelines(const std::atomic_bool& stop_loading,
+                                              const VideoCore::DiskResourceLoadCallback& callback) {
+    const std::size_t total = loaded_cached_pipelines.size();
+    if (total == 0) {
+        return;
     }
-    loaded_cached_pipelines.clear();
+    if (callback) {
+        callback(VideoCore::LoadCallbackStage::Build, 0, total, "Pipeline");
+    }
+    std::size_t done = 0;
+    for (GraphicsPipeline* const pipeline : loaded_cached_pipelines) {
+        if (stop_loading) {
+            break;
+        }
+        pipeline->WaitDone();
+        ++done;
+        if (callback) {
+            callback(VideoCore::LoadCallbackStage::Build, done, total, "Pipeline");
+        }
+    }
+    if (!stop_loading) {
+        loaded_cached_pipelines.clear();
+    }
 }
 
 ShaderDiskCache::SourceFileCacheVersionHash ShaderDiskCache::GetSourceFileCacheVersionHash() {
@@ -536,6 +567,10 @@ std::string ShaderDiskCache::GetPLFile(u64 title_id, bool is_temp) const {
            (is_temp ? "_temp" : "") + ".vkch";
 }
 
+std::string ShaderDiskCache::GetRomVSDoneFile(u64 title_id) const {
+    return parent.GetTransferableDir() + DIR_SEP + fmt::format("{:016X}_romvs.done", title_id);
+}
+
 bool ShaderDiskCache::RecreateCache(CacheFile& file, CacheFileType type) {
     file.SwitchMode(CacheFile::CacheOpMode::RECREATE);
 
@@ -637,12 +672,26 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
     CacheEntry::CacheEntryHeader curr_header = curr.Header();
     size_t curr_offset = curr.Position();
 
-    size_t current_callback_index = 0;
-    size_t tot_callback_index = tot_entries - 1;
+    size_t tot_callback_index = tot_entries > 0 ? (tot_entries - 1) : 0;
+    std::atomic<size_t> current_callback_index{0};
+    std::mutex callback_mutex;
+    const auto report_progress = [&](std::size_t inc = 1) {
+        const size_t idx = current_callback_index.fetch_add(inc, std::memory_order_relaxed);
+        if (callback) {
+            std::scoped_lock lock(callback_mutex);
+            callback(VideoCore::LoadCallbackStage::Build, idx, tot_callback_index, "Vertex Shader");
+        }
+    };
+
+    struct SpirvLoadJob {
+        u64 id{};
+        std::vector<u8> bytes;
+        vk::ShaderModule module{};
+    };
+    std::vector<SpirvLoadJob> spirv_jobs;
 
     // Scan the entire file first, while keeping track of configs and programs.
-    // SPIRV can be compiled directly and will be linked to the proper config entries
-    // later.
+    // SPIRV entries are queued and compiled in parallel on shader_workers.
     for (int i = 1; i < tot_entries; i++) {
 
         if (stop_loading) {
@@ -665,10 +714,7 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
             pending_programs.try_emplace(curr_header.Id(), curr_offset);
 
             // We won't use this entry sequentially again, so report progress.
-            if (callback) {
-                callback(VideoCore::LoadCallbackStage::Build, current_callback_index++,
-                         tot_callback_index, "Vertex Shader");
-            }
+            report_progress();
         } else if (curr_header.Type() == CacheEntryType::VS_SPIRV) {
 
             // Only use SPIRV entries if we are not regenerating the cache, as the driver or
@@ -682,35 +728,57 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
                     MALFORMED_DISK_CACHE;
                 }
 
-                const u8* spirv_data = curr.Data().data();
-                const size_t spirv_size = curr.Data().size();
-
-                auto [iter_prog, new_program] =
-                    programmable_vertex_cache.try_emplace(curr.Id(), parent.instance);
-                if (new_program) {
-                    LOG_DEBUG(Render_Vulkan, "    compiling SPIRV.");
-
-                    const auto spirv = std::span<const u32>(
-                        reinterpret_cast<const u32*>(spirv_data), spirv_size / sizeof(u32));
-
-                    iter_prog->second.module = CompileSPV(spirv, parent.instance.GetDevice());
-                    iter_prog->second.MarkDone();
-
-                    if (!iter_prog->second.module) {
-                        // Compilation failed for some reason, remove from cache to let it
-                        // be re-generated at runtime or during config and program processing.
-                        LOG_ERROR(Render_Vulkan, "Unexpected program compilation failure");
-                        programmable_vertex_cache.erase(iter_prog);
-                    }
+                const auto data_span = curr.Data();
+                if (!data_span.empty() &&
+                    programmable_vertex_cache.find(curr.Id()) == programmable_vertex_cache.end()) {
+                    SpirvLoadJob job;
+                    job.id = curr.Id();
+                    job.bytes.assign(data_span.begin(), data_span.end());
+                    spirv_jobs.push_back(std::move(job));
                 }
-            }
-
-            if (callback) {
-                callback(VideoCore::LoadCallbackStage::Build, current_callback_index++,
-                         tot_callback_index, "Vertex Shader");
+            } else {
+                report_progress();
             }
         } else {
             MALFORMED_DISK_CACHE;
+        }
+    }
+
+    if (!spirv_jobs.empty()) {
+        for (auto& job : spirv_jobs) {
+            parent.shader_workers.QueueWork([this, &job, &stop_loading, &report_progress] {
+                if (!stop_loading && job.bytes.size() >= sizeof(u32)) {
+                    const auto spirv = std::span<const u32>(
+                        reinterpret_cast<const u32*>(job.bytes.data()),
+                        job.bytes.size() / sizeof(u32));
+                    job.module = CompileSPV(spirv, parent.instance.GetDevice());
+                }
+                report_progress();
+            });
+        }
+        parent.shader_workers.WaitForRequests();
+        if (stop_loading) {
+            for (auto& job : spirv_jobs) {
+                if (job.module) {
+                    parent.instance.GetDevice().destroyShaderModule(job.module);
+                }
+            }
+            cleanup_on_error();
+            return true;
+        }
+        for (auto& job : spirv_jobs) {
+            if (!job.module) {
+                LOG_ERROR(Render_Vulkan, "Unexpected program compilation failure");
+                continue;
+            }
+            auto [iter_prog, new_program] =
+                programmable_vertex_cache.try_emplace(job.id, parent.instance);
+            if (new_program) {
+                iter_prog->second.module = job.module;
+                iter_prog->second.MarkDone();
+            } else {
+                parent.instance.GetDevice().destroyShaderModule(job.module);
+            }
         }
     }
 
@@ -730,10 +798,7 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
             return true;
         }
 
-        if (callback) {
-            callback(VideoCore::LoadCallbackStage::Build, current_callback_index++,
-                     tot_callback_index, "Vertex Shader");
-        }
+        report_progress();
 
         curr = vs_cache.ReadAt(offset);
         const VSConfigEntry* entry;
@@ -947,12 +1012,27 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
     CacheEntry::CacheEntryHeader curr_header = curr.Header();
     size_t curr_offset = curr.Position();
 
-    size_t current_callback_index = 0;
-    size_t tot_callback_index = tot_entries - 1;
+    size_t tot_callback_index = tot_entries > 0 ? (tot_entries - 1) : 0;
+    std::atomic<size_t> current_callback_index{0};
+    std::mutex callback_mutex;
+    const auto report_progress = [&](std::size_t inc = 1) {
+        const size_t idx = current_callback_index.fetch_add(inc, std::memory_order_relaxed);
+        if (callback) {
+            std::scoped_lock lock(callback_mutex);
+            callback(VideoCore::LoadCallbackStage::Build, idx, tot_callback_index,
+                     "Fragment Shader");
+        }
+    };
+
+    struct SpirvLoadJob {
+        u64 id{};
+        std::vector<u8> bytes;
+        vk::ShaderModule module{};
+    };
+    std::vector<SpirvLoadJob> spirv_jobs;
 
     // Scan the entire file first, while keeping track of configs.
-    // SPIRV can be compiled directly, if a config has a missing
-    // SPIRV entry it can be regenerated later.
+    // SPIRV entries are compiled in parallel on shader_workers.
     for (int i = 1; i < tot_entries; i++) {
         if (stop_loading) {
             cleanup_on_error();
@@ -983,50 +1063,74 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
                     MALFORMED_DISK_CACHE;
                 }
 
-                const u8* spirv_data = curr.Data().data();
-                const size_t spirv_size = curr.Data().size();
-
-                auto [iter_spirv, new_program] =
-                    fragment_shaders.try_emplace(curr.Id(), parent.instance);
-                if (new_program) {
-                    LOG_DEBUG(Render_Vulkan, "    compiling SPIRV.");
-
-                    const auto spirv = std::span<const u32>(
-                        reinterpret_cast<const u32*>(spirv_data), spirv_size / sizeof(u32));
-
-                    iter_spirv->second.module = CompileSPV(spirv, parent.instance.GetDevice());
-                    iter_spirv->second.MarkDone();
-
-                    if (!iter_spirv->second.module) {
-                        // Compilation failed for some reason, remove from cache to let it
-                        // be regenerated at runtime or during config processing.
-                        LOG_ERROR(Render_Vulkan, "Unexpected program compilation failure");
-                        fragment_shaders.erase(iter_spirv);
-                    }
+                const auto data_span = curr.Data();
+                if (!data_span.empty() && fragment_shaders.find(curr.Id()) == fragment_shaders.end()) {
+                    SpirvLoadJob job;
+                    job.id = curr.Id();
+                    job.bytes.assign(data_span.begin(), data_span.end());
+                    spirv_jobs.push_back(std::move(job));
                 }
-            }
-
-            if (callback) {
-                callback(VideoCore::LoadCallbackStage::Build, current_callback_index++,
-                         tot_callback_index, "Fragment Shader");
+            } else {
+                report_progress();
             }
         } else {
             MALFORMED_DISK_CACHE;
         }
     }
 
-    // Once we have all the shader instances created from SPIRV, we can link them to the FS configs.
+    if (!spirv_jobs.empty()) {
+        for (auto& job : spirv_jobs) {
+            parent.shader_workers.QueueWork([this, &job, &stop_loading, &report_progress] {
+                if (!stop_loading && job.bytes.size() >= sizeof(u32)) {
+                    const auto spirv = std::span<const u32>(
+                        reinterpret_cast<const u32*>(job.bytes.data()),
+                        job.bytes.size() / sizeof(u32));
+                    job.module = CompileSPV(spirv, parent.instance.GetDevice());
+                }
+                report_progress();
+            });
+        }
+        parent.shader_workers.WaitForRequests();
+        if (stop_loading) {
+            for (auto& job : spirv_jobs) {
+                if (job.module) {
+                    parent.instance.GetDevice().destroyShaderModule(job.module);
+                }
+            }
+            cleanup_on_error();
+            return true;
+        }
+        for (auto& job : spirv_jobs) {
+            if (!job.module) {
+                LOG_ERROR(Render_Vulkan, "Unexpected program compilation failure");
+                continue;
+            }
+            auto [iter_spirv, new_program] =
+                fragment_shaders.try_emplace(job.id, parent.instance);
+            if (new_program) {
+                iter_spirv->second.module = job.module;
+                iter_spirv->second.MarkDone();
+            } else {
+                parent.instance.GetDevice().destroyShaderModule(job.module);
+            }
+        }
+    }
+
+    // Once we have all the shader instances created from SPIRV, link or parallel-regenerate configs.
     LOG_DEBUG(Render_Vulkan, "Linking with config entries.");
+
+    struct RegenFSJob {
+        u64 hash{};
+        FSConfigEntry entry;
+        std::vector<u32> spirv;
+        vk::ShaderModule module{};
+    };
+    std::vector<RegenFSJob> regen_jobs;
 
     for (auto& offset : pending_configs) {
         if (stop_loading) {
             cleanup_on_error();
             return true;
-        }
-
-        if (callback) {
-            callback(VideoCore::LoadCallbackStage::Build, current_callback_index++,
-                     tot_callback_index, "Fragment Shader");
         }
 
         LOG_DEBUG(Render_Vulkan, "Linking {:016X}.", offset.first);
@@ -1035,12 +1139,10 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
             // SPIRV of config was already compiled, no need to regenerate
             // it from the cache. This can only happen if we are not regenerating
             // the cache.
+            report_progress();
             LOG_DEBUG(Render_Vulkan, "    linked with existing SPIRV.");
             continue;
         }
-
-        // Cached SPIRV not found, need to recompile. Should only happen if
-        // we are regenerating the cache.
 
         curr = fs_cache.ReadAt(offset.second);
         const FSConfigEntry* entry;
@@ -1054,44 +1156,67 @@ bool ShaderDiskCache::InitFSCache(const std::atomic_bool& stop_loading,
         const auto fs_config_hash = entry->fs_config.Hash();
         if (curr.Id() != fs_config_hash) {
             LOG_ERROR(Render_Vulkan, "Unexpected FSConfig hash mismatch");
+            report_progress();
             continue;
         }
 
-        const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);
-        auto& shader = it->second;
+        regen_jobs.push_back(RegenFSJob{
+            .hash = fs_config_hash,
+            .entry = *entry,
+        });
+    }
 
-        std::vector<u32> spirv;
-        if (parent.profile.vk_use_spirv_generator &&
-            !entry->fs_config.UsesSpirvIncompatibleConfig()) {
-            // Use SPIRV generator directly
-
-            spirv = SPIRV::GenerateFragmentShader(entry->fs_config, parent.profile);
-            shader.module = CompileSPV(spirv, parent.instance.GetDevice());
-        } else {
-            // Use GLSL generator then convert to SPIRV
-
-            UserConfig user{};
-            const std::string code_glsl =
-                GLSL::GenerateFragmentShader(entry->fs_config, user, parent.profile);
-
-            if (code_glsl.empty()) {
-                LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
-                fragment_shaders.erase(it);
+    if (!regen_jobs.empty()) {
+        for (auto& job : regen_jobs) {
+            parent.shader_workers.QueueWork([this, &job, &stop_loading, &report_progress] {
+                if (!stop_loading) {
+                    if (parent.profile.vk_use_spirv_generator &&
+                        !job.entry.fs_config.UsesSpirvIncompatibleConfig()) {
+                        job.spirv = SPIRV::GenerateFragmentShader(job.entry.fs_config, parent.profile);
+                        job.module = CompileSPV(job.spirv, parent.instance.GetDevice());
+                    } else {
+                        UserConfig user{};
+                        const std::string code_glsl =
+                            GLSL::GenerateFragmentShader(job.entry.fs_config, user, parent.profile);
+                        if (!code_glsl.empty()) {
+                            job.spirv = CompileGLSL(code_glsl, vk::ShaderStageFlagBits::eFragment);
+                            job.module = CompileSPV(job.spirv, parent.instance.GetDevice());
+                        } else {
+                            LOG_ERROR(Render_Vulkan, "Failed to retrieve fragment shader");
+                        }
+                    }
+                }
+                report_progress();
+            });
+        }
+        parent.shader_workers.WaitForRequests();
+        if (stop_loading) {
+            for (auto& job : regen_jobs) {
+                if (job.module) {
+                    parent.instance.GetDevice().destroyShaderModule(job.module);
+                }
+            }
+            cleanup_on_error();
+            return true;
+        }
+        for (auto& job : regen_jobs) {
+            if (!job.module) {
                 continue;
             }
-
-            spirv = CompileGLSL(code_glsl, vk::ShaderStageFlagBits::eFragment);
-            shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+            const auto [it, new_shader] =
+                fragment_shaders.try_emplace(job.hash, parent.instance);
+            if (new_shader) {
+                it->second.module = job.module;
+                it->second.MarkDone();
+                if (regenerate_file) {
+                    AppendFSSPIRV(*regenerate_file, job.spirv, job.hash);
+                    AppendFSConfig(*regenerate_file, job.entry, job.hash);
+                }
+            } else {
+                parent.instance.GetDevice().destroyShaderModule(job.module);
+            }
+            LOG_DEBUG(Render_Vulkan, "    linked with new SPIRV.");
         }
-        shader.MarkDone();
-
-        if (regenerate_file) {
-            // Append the config and SPIRV to the new file.
-            AppendFSSPIRV(*regenerate_file, spirv, fs_config_hash);
-            AppendFSConfig(*regenerate_file, *entry, fs_config_hash);
-        }
-
-        LOG_DEBUG(Render_Vulkan, "    linked with new SPIRV.");
     }
 
     if (regenerate_file) {
@@ -1170,12 +1295,27 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
     CacheEntry::CacheEntryHeader curr_header = curr.Header();
     size_t curr_offset = curr.Position();
 
-    size_t current_callback_index = 0;
-    size_t tot_callback_index = tot_entries - 1;
+    size_t tot_callback_index = tot_entries > 0 ? (tot_entries - 1) : 0;
+    std::atomic<size_t> current_callback_index{0};
+    std::mutex callback_mutex;
+    const auto report_progress = [&](std::size_t inc = 1) {
+        const size_t idx = current_callback_index.fetch_add(inc, std::memory_order_relaxed);
+        if (callback) {
+            std::scoped_lock lock(callback_mutex);
+            callback(VideoCore::LoadCallbackStage::Build, idx, tot_callback_index,
+                     "Geometry Shader");
+        }
+    };
+
+    struct SpirvLoadJob {
+        u64 id{};
+        std::vector<u8> bytes;
+        vk::ShaderModule module{};
+    };
+    std::vector<SpirvLoadJob> spirv_jobs;
 
     // Scan the entire file first, while keeping track of configs.
-    // SPIRV can be compiled directly, if a config has a missing
-    // SPIRV entry it can be regenerated later.
+    // SPIRV entries are compiled in parallel on shader_workers.
     for (int i = 1; i < tot_entries; i++) {
         if (stop_loading) {
             cleanup_on_error();
@@ -1196,11 +1336,7 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
                 pending_configs.push_back({curr_header.Id(), curr_offset});
             } else {
                 known_geometry_shaders.emplace(curr_header.Id());
-
-                if (callback) {
-                    callback(VideoCore::LoadCallbackStage::Build, current_callback_index++,
-                             tot_callback_index, "Geometry Shader");
-                }
+                report_progress();
             }
         } else if (curr_header.Type() == CacheEntryType::GS_SPIRV) {
 
@@ -1216,39 +1352,61 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
                     MALFORMED_DISK_CACHE;
                 }
 
-                const u8* spirv_data = curr.Data().data();
-                const size_t spirv_size = curr.Data().size();
-
-                auto [iter_spirv, new_program] =
-                    fixed_geometry_shaders.try_emplace(curr.Id(), parent.instance);
-                if (new_program) {
-                    LOG_DEBUG(Render_Vulkan, "    compiling SPIRV.");
-
-                    const auto spirv = std::span<const u32>(
-                        reinterpret_cast<const u32*>(spirv_data), spirv_size / sizeof(u32));
-
-                    iter_spirv->second.module = CompileSPV(spirv, parent.instance.GetDevice());
-                    iter_spirv->second.MarkDone();
-
-                    if (!iter_spirv->second.module) {
-                        // Compilation failed for some reason, remove from cache to let it
-                        // be regenerated at runtime or during config processing.
-                        LOG_ERROR(Render_Vulkan, "Unexpected program compilation failure");
-                        fixed_geometry_shaders.erase(iter_spirv);
-                    }
+                const auto data_span = curr.Data();
+                if (!data_span.empty() &&
+                    fixed_geometry_shaders.find(curr.Id()) == fixed_geometry_shaders.end()) {
+                    SpirvLoadJob job;
+                    job.id = curr.Id();
+                    job.bytes.assign(data_span.begin(), data_span.end());
+                    spirv_jobs.push_back(std::move(job));
                 }
-            }
-
-            if (callback) {
-                callback(VideoCore::LoadCallbackStage::Build, current_callback_index++,
-                         tot_callback_index, "Geometry Shader");
+            } else {
+                report_progress();
             }
         } else {
             MALFORMED_DISK_CACHE;
         }
     }
 
-    // Once we have all the shader instances created from SPIRV, we can link them to the FS configs.
+    if (!spirv_jobs.empty()) {
+        for (auto& job : spirv_jobs) {
+            parent.shader_workers.QueueWork([this, &job, &stop_loading, &report_progress] {
+                if (!stop_loading && job.bytes.size() >= sizeof(u32)) {
+                    const auto spirv = std::span<const u32>(
+                        reinterpret_cast<const u32*>(job.bytes.data()),
+                        job.bytes.size() / sizeof(u32));
+                    job.module = CompileSPV(spirv, parent.instance.GetDevice());
+                }
+                report_progress();
+            });
+        }
+        parent.shader_workers.WaitForRequests();
+        if (stop_loading) {
+            for (auto& job : spirv_jobs) {
+                if (job.module) {
+                    parent.instance.GetDevice().destroyShaderModule(job.module);
+                }
+            }
+            cleanup_on_error();
+            return true;
+        }
+        for (auto& job : spirv_jobs) {
+            if (!job.module) {
+                LOG_ERROR(Render_Vulkan, "Unexpected program compilation failure");
+                continue;
+            }
+            auto [iter_spirv, new_program] =
+                fixed_geometry_shaders.try_emplace(job.id, parent.instance);
+            if (new_program) {
+                iter_spirv->second.module = job.module;
+                iter_spirv->second.MarkDone();
+            } else {
+                parent.instance.GetDevice().destroyShaderModule(job.module);
+            }
+        }
+    }
+
+    // Once we have all the shader instances created from SPIRV, we can link them to the GS configs.
     LOG_DEBUG(Render_Vulkan, "Linking with config entries.");
 
     for (auto& offset : pending_configs) {
@@ -1257,10 +1415,7 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
             return true;
         }
 
-        if (callback) {
-            callback(VideoCore::LoadCallbackStage::Build, current_callback_index++,
-                     tot_callback_index, "Geometry Shader");
-        }
+        report_progress();
 
         LOG_DEBUG(Render_Vulkan, "Linking {:016X}.", offset.first);
 
@@ -1398,7 +1553,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
             }
 
             if (callback) {
-                callback(VideoCore::LoadCallbackStage::Build, current_callback_index++,
+                callback(VideoCore::LoadCallbackStage::Prepare, current_callback_index++,
                          tot_callback_index, "Pipeline");
             }
 
@@ -1464,7 +1619,8 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
             auto [it_pl, _] = graphics_pipelines.try_emplace(pl_hash_opt);
             it_pl.value() = std::make_unique<GraphicsPipeline>(
                 parent.instance, parent.renderpass_cache, info, *parent.driver_pipeline_cache,
-                *parent.pipeline_layout, shaders, &parent.pipeline_workers);
+                *parent.pipeline_layout, shaders, &parent.pipeline_workers,
+                &parent.pipelines_built_since_save);
 
             // The cached shaders are compiled above, so a pipeline that is not built yet was queued
             if (!it_pl.value()->TryBuild(false)) {
@@ -1543,6 +1699,703 @@ void ShaderDiskCache::AppendGSSPIRV(CacheFile& file, std::span<const u32> progra
 
 void ShaderDiskCache::AppendPLConfig(CacheFile& file, const PLConfigEntry& entry, u64 config_id) {
     file.Append(CacheEntryType::PL_CONFIG, config_id, entry, true);
+}
+
+namespace {
+
+struct RomVSDoneMarker {
+    u32 magic = 0x52565331; // "RVS1"
+    std::array<u8, 64> source_hash{};
+    u64 profile_hash{};
+};
+static_assert(std::is_trivially_copyable_v<RomVSDoneMarker>);
+
+struct LocalRomFSDirMeta {
+    u32_le parent_directory_offset;
+    u32_le next_sibling_offset;
+    u32_le first_child_directory_offset;
+    u32_le first_file_offset;
+    u32_le hash_bucket_next;
+    u32_le name_length;
+};
+static_assert(sizeof(LocalRomFSDirMeta) == 0x18);
+
+struct LocalRomFSFileMeta {
+    u32_le parent_directory_offset;
+    u32_le next_sibling_offset;
+    u64_le file_data_offset;
+    u64_le file_data_length;
+    u32_le hash_bucket_next;
+    u32_le name_length;
+};
+static_assert(sizeof(LocalRomFSFileMeta) == 0x20);
+
+std::string LowerAsciiExtFromUtf16(std::span<const u8> utf16le) {
+    std::string name;
+    name.reserve(utf16le.size() / 2);
+    for (size_t i = 0; i + 1 < utf16le.size(); i += 2) {
+        const u16 ch = static_cast<u16>(utf16le[i]) | (static_cast<u16>(utf16le[i + 1]) << 8);
+        name.push_back(ch < 128 ? static_cast<char>(std::tolower(static_cast<unsigned char>(ch)))
+                                : '?');
+    }
+    const size_t dot = name.find_last_of('.');
+    return dot == std::string::npos ? std::string{} : name.substr(dot);
+}
+
+bool ContainsShaderWordUtf16(std::span<const u8> utf16le) {
+    std::string name;
+    name.reserve(utf16le.size() / 2);
+    for (size_t i = 0; i + 1 < utf16le.size(); i += 2) {
+        const u16 ch = static_cast<u16>(utf16le[i]) | (static_cast<u16>(utf16le[i + 1]) << 8);
+        name.push_back(ch < 128 ? static_cast<char>(std::tolower(static_cast<unsigned char>(ch)))
+                                : '?');
+    }
+    return name.find("shader") != std::string::npos || name.find("shbin") != std::string::npos;
+}
+
+template <typename T>
+bool ReadStructFromBytes(std::span<const u8> buf, size_t offset, T& out) {
+    if (offset > buf.size() || sizeof(T) > buf.size() - offset) {
+        return false;
+    }
+    std::memcpy(&out, buf.data() + offset, sizeof(T));
+    return true;
+}
+
+struct PrecompileVSJob {
+    u64 spirv_id{};
+    Common::HashableString<> glsl;
+    std::vector<u32> spirv;
+    vk::ShaderModule module{};
+};
+
+void CollectDVLBFromBuffer(std::span<const u8> buf, const Pica::Shader::Profile& profile,
+                           std::unordered_set<u64>& seen_spirv_ids,
+                           const std::unordered_map<u64, Shader>& existing_cache,
+                           std::vector<PrecompileVSJob>& out_jobs) {
+    using nihstro::DVLBHeader;
+    using nihstro::DVLEHeader;
+    using nihstro::DVLPHeader;
+    using OutputAttr = Pica::RasterizerRegs::VSOutputAttributes;
+
+    constexpr size_t MIN_DVLB_SIZE = sizeof(DVLBHeader) + sizeof(u32) + sizeof(DVLPHeader) + sizeof(DVLEHeader);
+    if (buf.size() < MIN_DVLB_SIZE) {
+        return;
+    }
+
+    auto setup = std::make_unique<Pica::ShaderSetup>();
+    const size_t limit = buf.size() - MIN_DVLB_SIZE;
+    for (size_t pos = 0; pos <= limit; pos += 4) {
+        u32 magic = 0;
+        std::memcpy(&magic, buf.data() + pos, sizeof(magic));
+        if (magic != DVLBHeader::MAGIC_WORD) {
+            continue;
+        }
+
+        DVLBHeader dvlb{};
+        if (!ReadStructFromBytes(buf, pos, dvlb)) {
+            continue;
+        }
+        if (dvlb.num_programs == 0 || dvlb.num_programs > 32) {
+            continue;
+        }
+        const size_t dvle_table_bytes = static_cast<size_t>(dvlb.num_programs) * sizeof(u32);
+        if (sizeof(DVLBHeader) + dvle_table_bytes > buf.size() - pos) {
+            continue;
+        }
+
+        const size_t dvlp_pos = pos + sizeof(DVLBHeader) + dvle_table_bytes;
+        DVLPHeader dvlp{};
+        if (!ReadStructFromBytes(buf, dvlp_pos, dvlp) || dvlp.magic_word != DVLPHeader::MAGIC_WORD) {
+            continue;
+        }
+        if (dvlp.binary_size_words == 0 || dvlp.binary_size_words > Pica::MAX_PROGRAM_CODE_LENGTH ||
+            dvlp.swizzle_info_num_entries > Pica::MAX_SWIZZLE_DATA_LENGTH) {
+            continue;
+        }
+
+        const size_t code_bytes = static_cast<size_t>(dvlp.binary_size_words) * sizeof(u32);
+        if (dvlp.binary_offset > buf.size() - dvlp_pos ||
+            code_bytes > buf.size() - dvlp_pos - dvlp.binary_offset) {
+            continue;
+        }
+        const size_t swizzle_bytes =
+            static_cast<size_t>(dvlp.swizzle_info_num_entries) * 2 * sizeof(u32);
+        if (dvlp.swizzle_info_offset > buf.size() - dvlp_pos ||
+            swizzle_bytes > buf.size() - dvlp_pos - dvlp.swizzle_info_offset) {
+            continue;
+        }
+
+        Pica::ProgramCode program_code{};
+        std::memcpy(program_code.data(), buf.data() + dvlp_pos + dvlp.binary_offset, code_bytes);
+
+        Pica::SwizzleData swizzle_data{};
+        const u8* swz_ptr = buf.data() + dvlp_pos + dvlp.swizzle_info_offset;
+        for (u32 s = 0; s < dvlp.swizzle_info_num_entries; ++s) {
+            u32 pattern = 0;
+            std::memcpy(&pattern, swz_ptr + static_cast<size_t>(s) * 8, sizeof(u32));
+            swizzle_data[s] = pattern;
+        }
+
+        setup->UpdateProgramCode(program_code, dvlp.binary_size_words);
+        setup->UpdateSwizzleData(swizzle_data, dvlp.swizzle_info_num_entries);
+        setup->DoProgramCodeFixup();
+
+        bool any_valid_dvle = false;
+        size_t max_block_end = dvlp_pos + dvlp.binary_offset + code_bytes;
+        for (u32 p = 0; p < dvlb.num_programs; ++p) {
+            u32 dvle_rel_off = 0;
+            std::memcpy(&dvle_rel_off, buf.data() + pos + sizeof(DVLBHeader) + p * sizeof(u32),
+                        sizeof(u32));
+            if (dvle_rel_off > buf.size() - pos) {
+                continue;
+            }
+            const size_t dvle_pos = pos + dvle_rel_off;
+            DVLEHeader dvle{};
+            if (!ReadStructFromBytes(buf, dvle_pos, dvle) ||
+                dvle.magic_word != DVLEHeader::MAGIC_WORD) {
+                continue;
+            }
+            max_block_end = std::max(max_block_end, dvle_pos + sizeof(DVLEHeader));
+            if (dvle.type != DVLEHeader::ShaderType::VERTEX ||
+                dvle.main_offset_words >= dvlp.binary_size_words ||
+                dvle.output_register_table_size > 32) {
+                continue;
+            }
+            if (dvle.output_register_table_offset > buf.size() - dvle_pos) {
+                continue;
+            }
+            const size_t out_table_bytes = static_cast<size_t>(dvle.output_register_table_size) * 8;
+            if (out_table_bytes > buf.size() - dvle_pos - dvle.output_register_table_offset) {
+                continue;
+            }
+
+            any_valid_dvle = true;
+
+            std::array<OutputAttr, 7> raw_outputs{};
+            for (auto& attr : raw_outputs) {
+                attr.map_x.Assign(OutputAttr::INVALID);
+                attr.map_y.Assign(OutputAttr::INVALID);
+                attr.map_z.Assign(OutputAttr::INVALID);
+                attr.map_w.Assign(OutputAttr::INVALID);
+            }
+
+            u32 output_mask = 0;
+            const u8* out_ptr = buf.data() + dvle_pos + dvle.output_register_table_offset;
+            for (u32 o = 0; o < dvle.output_register_table_size; ++o) {
+                u64 hex = 0;
+                std::memcpy(&hex, out_ptr + static_cast<size_t>(o) * 8, sizeof(u64));
+                const u16 type = static_cast<u16>(hex & 0xFFFFu);
+                const u16 id = static_cast<u16>((hex >> 16) & 0xFFFFu);
+                const u8 mask = static_cast<u8>((hex >> 32) & 0xFu);
+                if (id >= 7) {
+                    continue;
+                }
+
+                OutputAttr::Semantic sems[4] = {OutputAttr::INVALID, OutputAttr::INVALID,
+                                                OutputAttr::INVALID, OutputAttr::INVALID};
+                switch (type) {
+                case 0: // POSITION
+                    sems[0] = OutputAttr::POSITION_X;
+                    sems[1] = OutputAttr::POSITION_Y;
+                    sems[2] = OutputAttr::POSITION_Z;
+                    sems[3] = OutputAttr::POSITION_W;
+                    break;
+                case 1: // QUATERNION
+                    sems[0] = OutputAttr::QUATERNION_X;
+                    sems[1] = OutputAttr::QUATERNION_Y;
+                    sems[2] = OutputAttr::QUATERNION_Z;
+                    sems[3] = OutputAttr::QUATERNION_W;
+                    break;
+                case 2: // COLOR
+                    sems[0] = OutputAttr::COLOR_R;
+                    sems[1] = OutputAttr::COLOR_G;
+                    sems[2] = OutputAttr::COLOR_B;
+                    sems[3] = OutputAttr::COLOR_A;
+                    break;
+                case 3: // TEXCOORD0
+                    sems[0] = OutputAttr::TEXCOORD0_U;
+                    sems[1] = OutputAttr::TEXCOORD0_V;
+                    break;
+                case 4: // TEXCOORD0_W
+                    sems[0] = OutputAttr::TEXCOORD0_W;
+                    break;
+                case 5: // TEXCOORD1
+                    sems[0] = OutputAttr::TEXCOORD1_U;
+                    sems[1] = OutputAttr::TEXCOORD1_V;
+                    break;
+                case 6: // TEXCOORD2
+                    sems[0] = OutputAttr::TEXCOORD2_U;
+                    sems[1] = OutputAttr::TEXCOORD2_V;
+                    break;
+                case 8: // VIEW
+                    sems[0] = OutputAttr::VIEW_X;
+                    sems[1] = OutputAttr::VIEW_Y;
+                    sems[2] = OutputAttr::VIEW_Z;
+                    break;
+                default:
+                    continue;
+                }
+
+                output_mask |= (1u << id);
+                if ((mask & 1u) && sems[0] != OutputAttr::INVALID)
+                    raw_outputs[id].map_x.Assign(sems[0]);
+                if ((mask & 2u) && sems[1] != OutputAttr::INVALID)
+                    raw_outputs[id].map_y.Assign(sems[1]);
+                if ((mask & 4u) && sems[2] != OutputAttr::INVALID)
+                    raw_outputs[id].map_z.Assign(sems[2]);
+                if ((mask & 8u) && sems[3] != OutputAttr::INVALID)
+                    raw_outputs[id].map_w.Assign(sems[3]);
+            }
+
+            if (output_mask == 0) {
+                output_mask = 1u;
+                raw_outputs[0].map_x.Assign(OutputAttr::POSITION_X);
+                raw_outputs[0].map_y.Assign(OutputAttr::POSITION_Y);
+                raw_outputs[0].map_z.Assign(OutputAttr::POSITION_Z);
+                raw_outputs[0].map_w.Assign(OutputAttr::POSITION_W);
+            }
+
+            Pica::RegsInternal dummy_regs{};
+            dummy_regs.vs.main_offset.Assign(dvle.main_offset_words);
+            dummy_regs.vs.output_mask.Assign(output_mask);
+            dummy_regs.lighting.disable.Assign(1);
+
+            // Count packed outputs and map hardware output registers into packed gs_state slots
+            u32 packed_total = 0;
+            std::array<OutputAttr, 7> packed_outputs{};
+            for (u32 reg = 0; reg < 7; ++reg) {
+                if (output_mask & (1u << reg)) {
+                    packed_outputs[packed_total++] = raw_outputs[reg];
+                }
+            }
+            dummy_regs.rasterizer.vs_output_total.Assign(packed_total);
+            for (u32 s = 0; s < packed_total; ++s) {
+                dummy_regs.rasterizer.vs_output_attributes[s] = packed_outputs[s];
+            }
+
+            const std::array<bool, 2> gs_modes = {
+                false,
+                profile.has_geometry_shader && !profile.has_fragment_shader_barycentric,
+            };
+            for (const bool use_gs : gs_modes) {
+                if (use_gs && !gs_modes[1]) {
+                    continue;
+                }
+                dummy_regs.lighting.disable.Assign(use_gs ? 0 : 1);
+                PicaVSConfig config{dummy_regs, *setup};
+
+                ExtraVSConfig extra{};
+                extra.use_clip_planes = profile.has_clip_planes;
+                extra.use_geometry_shader = use_gs;
+                extra.sanitize_mul = profile.enable_accurate_mul;
+                extra.separable_shader = profile.has_separable_shaders;
+                extra.load_flags.fill(AttribLoadFlags::Float);
+
+                auto glsl = Common::HashableString<>(
+                    GLSL::GenerateVertexShader(*setup, config, extra));
+                if (glsl.empty()) {
+                    continue;
+                }
+                const u64 spirv_id = glsl.Hash();
+                if (!seen_spirv_ids.insert(spirv_id).second ||
+                    existing_cache.find(spirv_id) != existing_cache.end()) {
+                    continue;
+                }
+                out_jobs.push_back(PrecompileVSJob{
+                    .spirv_id = spirv_id,
+                    .glsl = std::move(glsl),
+                });
+            }
+        }
+
+        if (any_valid_dvle && max_block_end > pos + 4) {
+            const size_t aligned_next = Common::AlignDown(max_block_end - 1, size_t{4});
+            if (aligned_next > pos) {
+                pos = aligned_next;
+            }
+        }
+    }
+}
+
+VertexLayout MakeCommonSoftwareLayout() {
+    constexpr std::array sizes = {4, 4, 2, 2, 2, 1, 4, 3};
+    VertexLayout layout{
+        .binding_count = 1,
+        .attribute_count = 8,
+    };
+    layout.bindings[0].binding.Assign(0);
+    layout.bindings[0].fixed.Assign(0);
+    layout.bindings[0].byte_count.Assign(22 * sizeof(float));
+
+    u32 offset = 0;
+    for (u32 i = 0; i < 8; ++i) {
+        auto& attr = layout.attributes[i];
+        attr.binding.Assign(0);
+        attr.location.Assign(i);
+        attr.offset.Assign(offset);
+        attr.type.Assign(Pica::PipelineRegs::VertexAttributeFormat::FLOAT);
+        attr.size.Assign(sizes[i]);
+        offset += sizes[i] * sizeof(float);
+    }
+    return layout;
+}
+
+} // namespace
+
+void ShaderDiskCache::PrecompileRomShaders(const std::atomic_bool& stop_loading,
+                                           const VideoCore::DiskResourceLoadCallback& callback) {
+    if (!Settings::values.use_disk_shader_cache || title_id == 0 || stop_loading) {
+        return;
+    }
+
+    const RomVSDoneMarker expected_marker{
+        .magic = 0x52565331,
+        .source_hash = GetSourceFileCacheVersionHash(),
+        .profile_hash = Common::ComputeStructHash64(parent.profile),
+    };
+    const std::string marker_path = GetRomVSDoneFile(title_id);
+    if (FileUtil::Exists(marker_path)) {
+        FileUtil::IOFile marker_file{marker_path, "rb"};
+        RomVSDoneMarker on_disk{};
+        if (marker_file.IsOpen() && marker_file.GetSize() == sizeof(on_disk) &&
+            marker_file.ReadBytes(&on_disk, sizeof(on_disk)) == sizeof(on_disk) &&
+            std::memcmp(&on_disk, &expected_marker, sizeof(on_disk)) == 0) {
+            LOG_INFO(Render_Vulkan,
+                     "ROM shader precompile marker up to date for title {:016X}", title_id);
+            return;
+        }
+    }
+
+    const auto start_time = std::chrono::steady_clock::now();
+    LOG_INFO(Render_Vulkan, "Scanning title {:016X} for static DVLB shaders...", title_id);
+
+    if (callback) {
+        callback(VideoCore::LoadCallbackStage::Prepare, 0, 0, "Preparing shader cache");
+    }
+
+    std::unordered_set<u64> seen_spirv_ids;
+    std::vector<PrecompileVSJob> jobs;
+
+    auto& loader = Core::System::GetInstance().GetAppLoader();
+    std::vector<u8> code_buf;
+    if (loader.ReadCode(code_buf) == Loader::ResultStatus::Success && !code_buf.empty()) {
+        CollectDVLBFromBuffer(code_buf, parent.profile, seen_spirv_ids, programmable_vertex_cache,
+                              jobs);
+        code_buf.clear();
+        code_buf.shrink_to_fit();
+    }
+
+    // Also scan RomFS shader packs/archives within a bounded read & wall-clock budget
+    std::shared_ptr<FileSys::RomFSReader> romfs;
+    if (!stop_loading && loader.ReadRomFS(romfs) == Loader::ResultStatus::Success && romfs &&
+        romfs->GetSize() >= sizeof(FileSys::RomFSHeader)) {
+        FileSys::RomFSHeader hdr{};
+        if (romfs->ReadFile(0, sizeof(hdr), reinterpret_cast<u8*>(&hdr)) == sizeof(hdr) &&
+            hdr.header_length == sizeof(FileSys::RomFSHeader) &&
+            hdr.directory_metadata_table.length > 0 &&
+            hdr.directory_metadata_table.length <= (32u << 20) &&
+            hdr.file_metadata_table.length > 0 &&
+            hdr.file_metadata_table.length <= (64u << 20)) {
+            std::vector<u8> dir_table(hdr.directory_metadata_table.length);
+            std::vector<u8> file_table(hdr.file_metadata_table.length);
+            if (romfs->ReadFile(hdr.directory_metadata_table.offset, dir_table.size(),
+                                dir_table.data()) == dir_table.size() &&
+                romfs->ReadFile(hdr.file_metadata_table.offset, file_table.size(),
+                                file_table.data()) == file_table.size()) {
+                struct RomFileSpan {
+                    int prio;
+                    u64 offset;
+                    u64 length;
+                };
+                std::vector<RomFileSpan> candidates;
+                std::unordered_set<u32> visited_dirs;
+                std::vector<std::pair<u32, bool>> dir_stack{{0u, false}};
+                constexpr u32 ROMFS_INVALID = 0xFFFFFFFFu;
+                std::size_t walk_guard = 0;
+
+                while (!dir_stack.empty() && !stop_loading && ++walk_guard < 200000) {
+                    const auto [dir_off, parent_shader_dir] = dir_stack.back();
+                    dir_stack.pop_back();
+                    if (dir_off == ROMFS_INVALID || dir_off + sizeof(LocalRomFSDirMeta) > dir_table.size() ||
+                        !visited_dirs.insert(dir_off).second) {
+                        continue;
+                    }
+                    LocalRomFSDirMeta dmeta{};
+                    std::memcpy(&dmeta, dir_table.data() + dir_off, sizeof(dmeta));
+                    bool in_shader_dir = parent_shader_dir;
+                    if (dmeta.name_length > 0 &&
+                        dir_off + sizeof(dmeta) + dmeta.name_length <= dir_table.size()) {
+                        in_shader_dir =
+                            in_shader_dir ||
+                            ContainsShaderWordUtf16(std::span<const u8>(
+                                dir_table.data() + dir_off + sizeof(dmeta), dmeta.name_length));
+                    }
+                    if (dmeta.next_sibling_offset != ROMFS_INVALID) {
+                        dir_stack.push_back({dmeta.next_sibling_offset, parent_shader_dir});
+                    }
+                    if (dmeta.first_child_directory_offset != ROMFS_INVALID) {
+                        dir_stack.push_back({dmeta.first_child_directory_offset, in_shader_dir});
+                    }
+
+                    u32 file_off = dmeta.first_file_offset;
+                    std::size_t file_guard = 0;
+                    while (file_off != ROMFS_INVALID &&
+                           file_off + sizeof(LocalRomFSFileMeta) <= file_table.size() &&
+                           ++file_guard < 200000) {
+                        LocalRomFSFileMeta fmeta{};
+                        std::memcpy(&fmeta, file_table.data() + file_off, sizeof(fmeta));
+                        const u64 abs_off = static_cast<u64>(hdr.file_data_offset) + fmeta.file_data_offset;
+                        const u64 len = fmeta.file_data_length;
+                        if (len >= 0x40 && len <= (12u << 20) &&
+                            abs_off + len <= romfs->GetSize()) {
+                            std::string ext;
+                            if (fmeta.name_length > 0 &&
+                                file_off + sizeof(fmeta) + fmeta.name_length <= file_table.size()) {
+                                ext = LowerAsciiExtFromUtf16(std::span<const u8>(
+                                    file_table.data() + file_off + sizeof(fmeta),
+                                    fmeta.name_length));
+                            }
+                            int prio = -1;
+                            if (ext == ".shbin" || ext == ".bcsh" || ext == ".csh" ||
+                                ext == ".vsh") {
+                                prio = 0;
+                            } else if (ext == ".bch" || ext == ".cgfx" || ext == ".bcres" ||
+                                       ext == ".cro" || in_shader_dir) {
+                                prio = 1;
+                            } else if (len <= (4u << 20)) {
+                                prio = 2;
+                            }
+                            if (prio >= 0) {
+                                candidates.push_back(RomFileSpan{prio, abs_off, len});
+                            }
+                        }
+                        file_off = fmeta.next_sibling_offset;
+                    }
+                }
+
+                std::stable_sort(candidates.begin(), candidates.end(),
+                                 [](const RomFileSpan& a, const RomFileSpan& b) {
+                                     return a.prio < b.prio;
+                                 });
+
+                constexpr u64 MAX_ROMFS_SCAN_BYTES = 64ull << 20;
+                constexpr auto MAX_SCAN_DURATION = std::chrono::milliseconds(2500);
+                u64 bytes_scanned = 0;
+                std::vector<u8> file_buf;
+                for (const auto& cand : candidates) {
+                    if (stop_loading) {
+                        break;
+                    }
+                    if (bytes_scanned + cand.length > MAX_ROMFS_SCAN_BYTES) {
+                        continue;
+                    }
+                    if (cand.prio > 0 &&
+                        (std::chrono::steady_clock::now() - start_time) > MAX_SCAN_DURATION) {
+                        break;
+                    }
+                    file_buf.resize(static_cast<size_t>(cand.length));
+                    if (romfs->ReadFile(cand.offset, cand.length, file_buf.data()) == cand.length) {
+                        bytes_scanned += cand.length;
+                        CollectDVLBFromBuffer(file_buf, parent.profile, seen_spirv_ids,
+                                              programmable_vertex_cache, jobs);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!jobs.empty() && !stop_loading) {
+        const std::size_t total = jobs.size();
+        std::atomic<std::size_t> done{0};
+        std::mutex cb_mutex;
+        if (callback) {
+            callback(VideoCore::LoadCallbackStage::Build, 0, total, "Vertex Shader");
+        }
+        for (auto& job : jobs) {
+            parent.shader_workers.QueueWork([this, &job, &stop_loading, &done, total, &cb_mutex,
+                                             &callback] {
+                if (!stop_loading) {
+                    job.spirv = CompileGLSL(job.glsl, vk::ShaderStageFlagBits::eVertex);
+                    job.glsl.value.clear();
+                    if (!job.spirv.empty()) {
+                        job.module = CompileSPV(job.spirv, parent.instance.GetDevice());
+                    }
+                }
+                const std::size_t cur = done.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (callback) {
+                    std::scoped_lock lock(cb_mutex);
+                    callback(VideoCore::LoadCallbackStage::Build, cur, total, "Vertex Shader");
+                }
+            });
+        }
+        parent.shader_workers.WaitForRequests();
+
+        std::size_t compiled_vs = 0;
+        for (auto& job : jobs) {
+            if (!job.module) {
+                continue;
+            }
+            if (stop_loading) {
+                parent.instance.GetDevice().destroyShaderModule(job.module);
+                continue;
+            }
+            auto [iter_prog, new_program] =
+                programmable_vertex_cache.try_emplace(job.spirv_id, parent.instance);
+            if (new_program) {
+                iter_prog->second.module = job.module;
+                iter_prog->second.MarkDone();
+                AppendVSSPIRV(vs_cache, job.spirv, job.spirv_id);
+                ++compiled_vs;
+            } else {
+                parent.instance.GetDevice().destroyShaderModule(job.module);
+            }
+        }
+        LOG_INFO(Render_Vulkan, "Precompiled {} unique ROM vertex shaders in {} ms", compiled_vs,
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - start_time)
+                     .count());
+    }
+
+    // Also warm up universal common Trivial-VS UI/blit/fade fragment shaders and pipelines
+    if (!stop_loading) {
+        using Source = Pica::TexturingRegs::TevStageConfig::Source;
+        using Op = Pica::TexturingRegs::TevStageConfig::Operation;
+        Pica::RegsInternal base_regs{};
+        base_regs.texturing.tev_stage0.color_op.Assign(Op::Replace);
+        base_regs.texturing.tev_stage0.alpha_op.Assign(Op::Replace);
+        base_regs.texturing.tev_stage0.color_source1.Assign(Source::PrimaryColor);
+        base_regs.texturing.tev_stage0.alpha_source1.Assign(Source::PrimaryColor);
+
+        Pica::RegsInternal tex_regs = base_regs;
+        tex_regs.texturing.main_config.texture0_enable.Assign(1);
+        tex_regs.texturing.tev_stage0.color_op.Assign(Op::Modulate);
+        tex_regs.texturing.tev_stage0.alpha_op.Assign(Op::Modulate);
+        tex_regs.texturing.tev_stage0.color_source1.Assign(Source::Texture0);
+        tex_regs.texturing.tev_stage0.color_source2.Assign(Source::PrimaryColor);
+        tex_regs.texturing.tev_stage0.alpha_source1.Assign(Source::Texture0);
+        tex_regs.texturing.tev_stage0.alpha_source2.Assign(Source::PrimaryColor);
+
+        const VertexLayout sw_layout = MakeCommonSoftwareLayout();
+        for (const auto& tmpl_regs : {base_regs, tex_regs}) {
+            for (const bool blend_on : {false, true}) {
+                Pica::RegsInternal r = tmpl_regs;
+                r.framebuffer.output_merger.alphablend_enable.Assign(blend_on ? 1 : 0);
+                if (blend_on) {
+                    r.framebuffer.output_merger.alpha_blending.blend_equation_rgb.Assign(
+                        Pica::FramebufferRegs::BlendEquation::Add);
+                    r.framebuffer.output_merger.alpha_blending.blend_equation_a.Assign(
+                        Pica::FramebufferRegs::BlendEquation::Add);
+                    r.framebuffer.output_merger.alpha_blending.factor_source_rgb.Assign(
+                        Pica::FramebufferRegs::BlendFactor::SourceAlpha);
+                    r.framebuffer.output_merger.alpha_blending.factor_dest_rgb.Assign(
+                        Pica::FramebufferRegs::BlendFactor::OneMinusSourceAlpha);
+                    r.framebuffer.output_merger.alpha_blending.factor_source_a.Assign(
+                        Pica::FramebufferRegs::BlendFactor::SourceAlpha);
+                    r.framebuffer.output_merger.alpha_blending.factor_dest_a.Assign(
+                        Pica::FramebufferRegs::BlendFactor::OneMinusSourceAlpha);
+                }
+
+                const FSConfig fs_config{r};
+                const u64 fs_hash = fs_config.Hash();
+                auto [it_fs, new_fs] = fragment_shaders.try_emplace(fs_hash, parent.instance);
+                if (new_fs) {
+                    std::vector<u32> spirv;
+                    if (parent.profile.vk_use_spirv_generator &&
+                        !fs_config.UsesSpirvIncompatibleConfig()) {
+                        spirv = SPIRV::GenerateFragmentShader(fs_config, parent.profile);
+                    } else {
+                        UserConfig user{};
+                        const std::string code =
+                            GLSL::GenerateFragmentShader(fs_config, user, parent.profile);
+                        spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eFragment);
+                    }
+                    it_fs->second.module = CompileSPV(spirv, parent.instance.GetDevice());
+                    it_fs->second.MarkDone();
+                    if (!it_fs->second.module) {
+                        fragment_shaders.erase(it_fs);
+                        continue;
+                    }
+                    AppendFSSPIRV(fs_cache, spirv, fs_hash);
+                    FSConfigEntry fs_entry{.version = FSConfigEntry::EXPECTED_VERSION,
+                                           .fs_config = fs_config};
+                    AppendFSConfig(fs_cache, fs_entry, fs_hash);
+                }
+
+                for (const auto color_fmt :
+                     {VideoCore::PixelFormat::RGBA8, VideoCore::PixelFormat::RGB565}) {
+                    for (const auto depth_fmt :
+                         {VideoCore::PixelFormat::D24S8, VideoCore::PixelFormat::Invalid}) {
+                        PipelineInfo pinfo{};
+                        pinfo.state.shader_ids[ProgramType::VS] = 0;
+                        pinfo.state.shader_ids[ProgramType::FS] = fs_hash;
+                        pinfo.state.shader_ids[ProgramType::GS] = 0;
+                        pinfo.state.attachments.color = color_fmt;
+                        pinfo.state.attachments.depth = depth_fmt;
+                        pinfo.state.attachments.sample_count = 1;
+                        pinfo.state.vertex_layout = sw_layout;
+                        pinfo.state.rasterization.topology.Assign(
+                            Pica::PipelineRegs::TriangleTopology::List);
+                        pinfo.state.rasterization.cull_mode.Assign(
+                            Pica::RasterizerRegs::CullMode::KeepAll);
+                        pinfo.state.blending.blend_enable = blend_on ? 1 : 0;
+                        pinfo.state.blending.color_write_mask = 0xF;
+                        pinfo.state.blending.logic_op = Pica::FramebufferRegs::LogicOp::Copy;
+                        pinfo.state.blending.color_blend_eq.Assign(
+                            Pica::FramebufferRegs::BlendEquation::Add);
+                        pinfo.state.blending.alpha_blend_eq.Assign(
+                            Pica::FramebufferRegs::BlendEquation::Add);
+                        pinfo.state.blending.src_color_blend_factor.Assign(
+                            blend_on ? Pica::FramebufferRegs::BlendFactor::SourceAlpha
+                                     : Pica::FramebufferRegs::BlendFactor::One);
+                        pinfo.state.blending.dst_color_blend_factor.Assign(
+                            blend_on ? Pica::FramebufferRegs::BlendFactor::OneMinusSourceAlpha
+                                     : Pica::FramebufferRegs::BlendFactor::Zero);
+                        pinfo.state.blending.src_alpha_blend_factor.Assign(
+                            blend_on ? Pica::FramebufferRegs::BlendFactor::SourceAlpha
+                                     : Pica::FramebufferRegs::BlendFactor::One);
+                        pinfo.state.blending.dst_alpha_blend_factor.Assign(
+                            blend_on ? Pica::FramebufferRegs::BlendFactor::OneMinusSourceAlpha
+                                     : Pica::FramebufferRegs::BlendFactor::Zero);
+                        pinfo.state.depth_stencil.depth_test_enable.Assign(
+                            depth_fmt != VideoCore::PixelFormat::Invalid ? 1 : 0);
+                        pinfo.state.depth_stencil.depth_write_enable.Assign(0);
+                        pinfo.state.depth_stencil.depth_compare_op.Assign(
+                            Pica::FramebufferRegs::CompareFunc::Always);
+
+                        const u64 opt_hash = pinfo.state.OptimizedHash(parent.instance);
+                        if (graphics_pipelines.find(opt_hash) != graphics_pipelines.end()) {
+                            continue;
+                        }
+                        std::array<Shader*, MAX_SHADER_STAGES> stages = {
+                            &parent.trivial_vertex_shader, &it_fs->second, nullptr};
+                        auto [it_pl, inserted] = graphics_pipelines.try_emplace(opt_hash);
+                        it_pl.value() = std::make_unique<GraphicsPipeline>(
+                            parent.instance, parent.renderpass_cache, pinfo,
+                            *parent.driver_pipeline_cache, *parent.pipeline_layout, stages,
+                            &parent.pipeline_workers, &parent.pipelines_built_since_save);
+                        if (!it_pl.value()->TryBuild(false)) {
+                            loaded_cached_pipelines.push_back(it_pl.value().get());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!stop_loading && parent.EnsureDirectories()) {
+        const std::string tmp_path = marker_path + ".tmp";
+        FileUtil::IOFile out_marker{tmp_path, "wb"};
+        if (out_marker.IsOpen() &&
+            out_marker.WriteBytes(&expected_marker, sizeof(expected_marker)) ==
+                sizeof(expected_marker)) {
+            out_marker.Close();
+            FileUtil::Rename(tmp_path, marker_path);
+        } else {
+            out_marker.Close();
+            FileUtil::Delete(tmp_path);
+        }
+    }
 }
 
 } // namespace Vulkan

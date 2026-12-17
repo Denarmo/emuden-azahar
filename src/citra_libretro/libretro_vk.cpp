@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_set>
 #include <vector>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
@@ -20,6 +22,7 @@
 #include <vk_mem_alloc.h>
 
 static const struct retro_hw_render_interface_vulkan* vulkan_intf;
+static std::unordered_set<std::string> g_enabled_device_extensions;
 
 namespace LibRetro {
 
@@ -82,31 +85,122 @@ bool CreateVulkanDevice(struct retro_vulkan_context* context, VkInstance instanc
 
     // Start with frontend's required extensions
     std::vector<const char*> enabled_exts;
-    enabled_exts.reserve(num_required_device_extensions + 10);
+    enabled_exts.reserve(num_required_device_extensions + 18);
     for (unsigned i = 0; i < num_required_device_extensions; i++) {
         if (required_device_extensions[i]) {
             enabled_exts.push_back(required_device_extensions[i]);
         }
     }
 
-    // Add extensions we want (if available)
+    // Query driver identity & API version so blacklists match Instance::CreateDevice
+    VkPhysicalDeviceDriverProperties driver_props{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    props2.pNext = &driver_props;
+    if (auto vkGetPhysicalDeviceProperties2 =
+            reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+                get_instance_proc_addr(instance, "vkGetPhysicalDeviceProperties2"))) {
+        vkGetPhysicalDeviceProperties2(gpu, &props2);
+    } else if (auto vkGetPhysicalDeviceProperties =
+                   reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+                       get_instance_proc_addr(instance, "vkGetPhysicalDeviceProperties"))) {
+        vkGetPhysicalDeviceProperties(gpu, &props2.properties);
+    }
+
+    const auto driver_id = static_cast<vk::DriverId>(driver_props.driverID);
+    const bool is_nvidia = driver_id == vk::DriverId::eNvidiaProprietary;
+    const bool is_moltenvk = driver_id == vk::DriverId::eMoltenvk;
+    const bool is_arm = driver_id == vk::DriverId::eArmProprietary;
+    const bool is_qualcomm = driver_id == vk::DriverId::eQualcommProprietary;
+    const bool is_turnip = driver_id == vk::DriverId::eMesaTurnip;
+    const bool is_qualcomm_legacy_eds =
+        is_qualcomm && (props2.properties.apiVersion < VK_MAKE_API_VERSION(0, 1, 3, 0));
+
+    // Query actual device features2 chain before enabling extensions
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT query_eds{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT query_pccc{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT query_cbc{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    VkPhysicalDeviceIndexTypeUint8FeaturesEXT query_uint8{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT};
+    VkPhysicalDeviceRobustness2FeaturesEXT query_robust2{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT query_interlock{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR query_barycentric{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR query_timeline{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
+
+    query_eds.pNext = &query_pccc;
+    query_pccc.pNext = &query_cbc;
+    query_cbc.pNext = &query_uint8;
+    query_uint8.pNext = &query_robust2;
+    query_robust2.pNext = &query_interlock;
+    query_interlock.pNext = &query_barycentric;
+    query_barycentric.pNext = &query_timeline;
+
+    VkPhysicalDeviceFeatures2 query_features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    query_features2.pNext = &query_eds;
+    if (auto vkGetPhysicalDeviceFeatures2 =
+            reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                get_instance_proc_addr(instance, "vkGetPhysicalDeviceFeatures2"))) {
+        vkGetPhysicalDeviceFeatures2(gpu, &query_features2);
+    } else if (auto vkGetPhysicalDeviceFeatures =
+                   reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+                       get_instance_proc_addr(instance, "vkGetPhysicalDeviceFeatures"))) {
+        vkGetPhysicalDeviceFeatures(gpu, &query_features2.features);
+    }
+
+    const VkPhysicalDeviceFeatures& device_features = query_features2.features;
+
+    // Add extensions we want (if available and not blacklisted)
     AddExtensionIfAvailable(enabled_exts, available_exts, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     AddExtensionIfAvailable(enabled_exts, available_exts, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+    AddExtensionIfAvailable(enabled_exts, available_exts, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+    AddExtensionIfAvailable(enabled_exts, available_exts, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
     AddExtensionIfAvailable(enabled_exts, available_exts,
                             VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
     AddExtensionIfAvailable(enabled_exts, available_exts,
                             VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-    AddExtensionIfAvailable(enabled_exts, available_exts, VK_EXT_TOOLING_INFO_EXTENSION_NAME);
+    if (!is_moltenvk) {
+        AddExtensionIfAvailable(enabled_exts, available_exts, VK_EXT_TOOLING_INFO_EXTENSION_NAME);
+    }
     AddExtensionIfAvailable(enabled_exts, available_exts, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
-    const bool has_custom_border_color = AddExtensionIfAvailable(
-        enabled_exts, available_exts, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
 
-    // These are beneficial but blacklisted on some platforms due to driver bugs
-    // For now, let the Instance class handle these decisions
-    // AddExtensionIfAvailable(enabled_exts, available_exts,
-    // VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
-    // AddExtensionIfAvailable(enabled_exts, available_exts,
-    // VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+    const bool has_timeline_semaphore =
+        !(is_qualcomm || is_turnip) && query_timeline.timelineSemaphore &&
+        AddExtensionIfAvailable(enabled_exts, available_exts,
+                                VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    const bool has_extended_dynamic_state =
+        !(is_arm || is_qualcomm_legacy_eds) && query_eds.extendedDynamicState &&
+        AddExtensionIfAvailable(enabled_exts, available_exts,
+                                VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+    const bool has_pipeline_creation_cache_control =
+        !is_nvidia && query_pccc.pipelineCreationCacheControl &&
+        AddExtensionIfAvailable(enabled_exts, available_exts,
+                                VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
+    const bool has_custom_border_color =
+        !is_qualcomm && query_cbc.customBorderColors &&
+        AddExtensionIfAvailable(enabled_exts, available_exts,
+                                VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+    const bool has_index_type_uint8 =
+        !is_moltenvk && query_uint8.indexTypeUint8 &&
+        AddExtensionIfAvailable(enabled_exts, available_exts,
+                                VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME);
+    const bool has_robustness2 =
+        query_robust2.nullDescriptor &&
+        AddExtensionIfAvailable(enabled_exts, available_exts, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+    const bool has_fragment_shader_interlock =
+        !is_nvidia && query_interlock.fragmentShaderPixelInterlock &&
+        AddExtensionIfAvailable(enabled_exts, available_exts,
+                                VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
+    const bool has_fragment_shader_barycentric =
+        !is_moltenvk && query_barycentric.fragmentShaderBarycentric &&
+        AddExtensionIfAvailable(enabled_exts, available_exts,
+                                VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
 
     // Merge frontend's required features with our baseline
     VkPhysicalDeviceFeatures merged_features{};
@@ -119,22 +213,19 @@ bool CreateVulkanDevice(struct retro_vulkan_context* context, VkInstance instanc
         }
     }
 
-    // Query actual device features so we only request what's supported
-    PFN_vkGetPhysicalDeviceFeatures vkGetPhysicalDeviceFeatures =
-        (PFN_vkGetPhysicalDeviceFeatures)get_instance_proc_addr(instance,
-                                                                "vkGetPhysicalDeviceFeatures");
-    VkPhysicalDeviceFeatures device_features{};
-    vkGetPhysicalDeviceFeatures(gpu, &device_features);
-
     // Request features we want, gated by actual device support
     if (device_features.geometryShader)
         merged_features.geometryShader = VK_TRUE;
+    if (device_features.sampleRateShading)
+        merged_features.sampleRateShading = VK_TRUE;
     if (device_features.logicOp)
         merged_features.logicOp = VK_TRUE;
     if (device_features.samplerAnisotropy)
         merged_features.samplerAnisotropy = VK_TRUE;
     if (device_features.fragmentStoresAndAtomics)
         merged_features.fragmentStoresAndAtomics = VK_TRUE;
+    if (device_features.shaderStorageImageMultisample)
+        merged_features.shaderStorageImageMultisample = VK_TRUE;
     if (device_features.shaderClipDistance)
         merged_features.shaderClipDistance = VK_TRUE;
 
@@ -175,9 +266,66 @@ bool CreateVulkanDevice(struct retro_vulkan_context* context, VkInstance instanc
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     if (has_custom_border_color) {
         custom_border_color_features.customBorderColors = VK_TRUE;
-        custom_border_color_features.customBorderColorWithoutFormat = VK_TRUE;
+        custom_border_color_features.customBorderColorWithoutFormat =
+            query_cbc.customBorderColorWithoutFormat;
         custom_border_color_features.pNext = enabled_features.pNext;
         enabled_features.pNext = &custom_border_color_features;
+    }
+
+    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timeline_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
+    if (has_timeline_semaphore) {
+        timeline_features.timelineSemaphore = VK_TRUE;
+        timeline_features.pNext = enabled_features.pNext;
+        enabled_features.pNext = &timeline_features;
+    }
+
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    if (has_extended_dynamic_state) {
+        eds_features.extendedDynamicState = VK_TRUE;
+        eds_features.pNext = enabled_features.pNext;
+        enabled_features.pNext = &eds_features;
+    }
+
+    VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT pccc_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT};
+    if (has_pipeline_creation_cache_control) {
+        pccc_features.pipelineCreationCacheControl = VK_TRUE;
+        pccc_features.pNext = enabled_features.pNext;
+        enabled_features.pNext = &pccc_features;
+    }
+
+    VkPhysicalDeviceIndexTypeUint8FeaturesEXT uint8_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT};
+    if (has_index_type_uint8) {
+        uint8_features.indexTypeUint8 = VK_TRUE;
+        uint8_features.pNext = enabled_features.pNext;
+        enabled_features.pNext = &uint8_features;
+    }
+
+    VkPhysicalDeviceRobustness2FeaturesEXT robust2_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    if (has_robustness2) {
+        robust2_features.nullDescriptor = VK_TRUE;
+        robust2_features.pNext = enabled_features.pNext;
+        enabled_features.pNext = &robust2_features;
+    }
+
+    VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlock_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
+    if (has_fragment_shader_interlock) {
+        interlock_features.fragmentShaderPixelInterlock = VK_TRUE;
+        interlock_features.pNext = enabled_features.pNext;
+        enabled_features.pNext = &interlock_features;
+    }
+
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    if (has_fragment_shader_barycentric) {
+        barycentric_features.fragmentShaderBarycentric = VK_TRUE;
+        barycentric_features.pNext = enabled_features.pNext;
+        enabled_features.pNext = &barycentric_features;
     }
 
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -197,6 +345,13 @@ bool CreateVulkanDevice(struct retro_vulkan_context* context, VkInstance instanc
     if (result != VK_SUCCESS) {
         LOG_CRITICAL(Render_Vulkan, "vkCreateDevice failed: {}", static_cast<int>(result));
         return false;
+    }
+
+    g_enabled_device_extensions.clear();
+    for (const char* ext : enabled_exts) {
+        if (ext) {
+            g_enabled_device_extensions.emplace(ext);
+        }
     }
 
     // Get the queue
@@ -286,7 +441,10 @@ LibRetroVKInstance::LibRetroVKInstance(Frontend::EmuWindow& window,
     const std::vector extensions = physical_device.enumerateDeviceExtensionProperties();
     available_extensions.reserve(extensions.size());
     for (const auto& extension : extensions) {
-        available_extensions.emplace_back(extension.extensionName.data());
+        const std::string ext_name(extension.extensionName.data());
+        if (g_enabled_device_extensions.empty() || g_enabled_device_extensions.contains(ext_name)) {
+            available_extensions.emplace_back(ext_name);
+        }
     }
 
     // Get queues from LibRetro
@@ -310,9 +468,13 @@ LibRetroVKInstance::LibRetroVKInstance(Frontend::EmuWindow& window,
     // available
     if (extended_dynamic_state) {
         if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetCullModeEXT ||
+            !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetFrontFaceEXT ||
+            !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetPrimitiveTopologyEXT ||
             !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetDepthTestEnableEXT ||
             !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetDepthWriteEnableEXT ||
-            !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetFrontFaceEXT) {
+            !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetDepthCompareOpEXT ||
+            !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetStencilTestEnableEXT ||
+            !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetStencilOpEXT) {
             LOG_WARNING(Render_Vulkan, "Extended dynamic state function pointers not available in "
                                        "LibRetro context, disabling");
             extended_dynamic_state = false;

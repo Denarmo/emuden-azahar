@@ -41,7 +41,12 @@ public:
     GraphicsPipeline* GetPipeline(const PipelineInfo& info);
 
     /// Waits until the pipelines queued while loading the cache are built
-    void WaitLoadCachedPipelines();
+    void WaitLoadCachedPipelines(const std::atomic_bool& stop_loading = std::atomic_bool{false},
+                                 const VideoCore::DiskResourceLoadCallback& callback = {});
+
+    /// Precompiles static ROM vertex shaders and common UI pipelines on cold launch
+    void PrecompileRomShaders(const std::atomic_bool& stop_loading,
+                              const VideoCore::DiskResourceLoadCallback& callback);
 
     u64 GetProgramID() const {
         return title_id;
@@ -311,6 +316,7 @@ private:
     std::string GetFSFile(u64 title_id, bool is_temp) const;
     std::string GetGSFile(u64 title_id, bool is_temp) const;
     std::string GetPLFile(u64 title_id, bool is_temp) const;
+    std::string GetRomVSDoneFile(u64 title_id) const;
 
     bool RecreateCache(CacheFile& file, CacheFileType type);
 

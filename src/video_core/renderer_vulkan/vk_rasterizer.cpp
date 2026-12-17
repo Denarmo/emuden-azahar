@@ -146,6 +146,7 @@ RasterizerVulkan::~RasterizerVulkan() = default;
 void RasterizerVulkan::TickFrame() {
     scheduler.WaitWorker();
     res_cache.TickFrame();
+    pipeline_cache.FlushDriverCacheIfDirty();
 }
 
 void RasterizerVulkan::LoadDefaultDiskResources(
@@ -162,6 +163,7 @@ void RasterizerVulkan::LoadDefaultDiskResources(
     }
 
     pipeline_cache.SetAccurateMul(accurate_mul);
+    pipeline_cache.SetPrecompileShaders(precompile_shaders);
     if (pipeline_cache.LoadCacheCrashed(program_id)) {
         LOG_WARNING(Render_Vulkan,
                     "Last load of the shader cache of title_id={:016X} crashed, not loading it",
@@ -488,7 +490,7 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
         SetupIndexArray();
     }
 
-    const bool wait_built = !async_shaders || regs.pipeline.num_vertices <= 6;
+    const bool wait_built = !async_shaders;
     if (!pipeline_cache.BindPipeline(pipeline_info, wait_built)) {
         return true;
     }
@@ -632,7 +634,10 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     if (accelerate) {
         succeeded = AccelerateDrawBatchInternal(is_indexed);
     } else {
-        pipeline_cache.BindPipeline(pipeline_info, true);
+        if (!pipeline_cache.BindPipeline(pipeline_info, !async_shaders)) {
+            vertex_batch.clear();
+            return true;
+        }
 
         const u32 vertex_count = static_cast<u32>(vertex_batch.size());
         const u32 vertex_size = vertex_count * sizeof(HardwareVertex);

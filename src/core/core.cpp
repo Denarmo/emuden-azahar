@@ -869,6 +869,9 @@ void System::Reset() {
     // Reload the system with the same setting
     [[maybe_unused]] const System::ResultStatus result =
         Load(*m_emu_window, m_filepath, m_secondary_window);
+    if (result == ResultStatus::Success && gpu && Settings::values.use_disk_shader_cache) {
+        gpu->Renderer().Rasterizer()->LoadDefaultDiskResources(false, nullptr);
+    }
 }
 
 void System::ApplySettings() {
@@ -1041,16 +1044,20 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         // Apply per program settings and switch the shader cache to the title running when the
         // savestate was created.
         // TODO(PabloMK7): Find better way to obtain the program ID.
+        u64 target_program_id = title_id;
         const u32 thread_id = gsp->GetActiveClientThreadId();
         if (thread_id != std::numeric_limits<u32>::max()) {
             const auto thread = kernel->GetThreadByID(thread_id);
             if (thread) {
                 const std::shared_ptr<Kernel::Process> process = thread->owner_process.lock();
-                if (process) {
-                    gpu->ApplyPerProgramSettings(process->codeset->program_id);
-                    gpu->Renderer().Rasterizer()->SwitchDiskResources(process->codeset->program_id);
+                if (process && process->codeset) {
+                    target_program_id = process->codeset->program_id;
                 }
             }
+        }
+        if (target_program_id != 0) {
+            gpu->ApplyPerProgramSettings(target_program_id);
+            gpu->Renderer().Rasterizer()->SwitchDiskResources(target_program_id);
         }
     } else {
         u32 cheats_pid = cheat_engine.GetConnectedPID();

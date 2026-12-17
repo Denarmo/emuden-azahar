@@ -86,7 +86,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              RenderManager& renderpass_cache_, DescriptorUpdateQueue& update_queue_)
     : instance{instance_}, scheduler{scheduler_}, renderpass_cache{renderpass_cache_},
       update_queue{update_queue_},
-      num_worker_threads{std::max(std::thread::hardware_concurrency(), 2U) / 2},
+      num_worker_threads{std::clamp<std::size_t>(
+          std::thread::hardware_concurrency() > 2 ? std::thread::hardware_concurrency() - 1 : 2,
+          2, 8)},
       pipeline_workers{num_worker_threads, "Pipeline workers"},
       shader_workers{num_worker_threads, "Shader workers"},
       descriptor_heaps{
@@ -149,6 +151,7 @@ void PipelineCache::BuildLayout() {
 PipelineCache::~PipelineCache() {
     pipeline_workers.WaitForRequests();
     shader_workers.WaitForRequests();
+    cache_save_worker.WaitForRequests();
     SaveDriverPipelineDiskCache();
 }
 
@@ -157,8 +160,23 @@ void PipelineCache::LoadCache(const std::atomic_bool& stop_loading,
     const bool flag_set = SetCacheLoadFlag(GetProgramID());
     LoadDriverPipelineDiskCache(stop_loading, callback);
     LoadDiskCache(stop_loading, callback);
+    if (!stop_loading && Settings::values.use_disk_shader_cache && precompile_shaders &&
+        curr_disk_cache) {
+        curr_disk_cache->PrecompileRomShaders(stop_loading, callback);
+    }
+    if (Settings::values.use_disk_shader_cache && precompile_shaders && curr_disk_cache) {
+        curr_disk_cache->WaitLoadCachedPipelines(stop_loading, callback);
+        if (!stop_loading && pipelines_built_since_save.load(std::memory_order_relaxed) > 0) {
+            SaveDriverPipelineDiskCache();
+            pipelines_built_since_save.store(0, std::memory_order_relaxed);
+        }
+    }
     if (flag_set) {
-        QueueClearCacheLoadFlag(GetProgramID());
+        if (!stop_loading && precompile_shaders) {
+            FileUtil::Delete(GetLoadFlagPath(GetProgramID()));
+        } else {
+            QueueClearCacheLoadFlag(GetProgramID());
+        }
     }
 }
 
@@ -188,15 +206,31 @@ void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loadi
 
     // Save current driver cache, if one was loaded, update program ID and load the new driver cache
     if (curr_disk_cache) {
+        cache_save_worker.WaitForRequests();
         SaveDriverPipelineDiskCache();
     }
     SetProgramID(title_id);
-    LoadDriverPipelineDiskCache(stop_loading, nullptr);
+    LoadDriverPipelineDiskCache(stop_loading, callback);
 
     // Switch the disk shader cache after driver cache is switched
     SwitchDiskCache(title_id, stop_loading, callback);
+    if (!stop_loading && Settings::values.use_disk_shader_cache && precompile_shaders &&
+        curr_disk_cache) {
+        curr_disk_cache->PrecompileRomShaders(stop_loading, callback);
+    }
+    if (Settings::values.use_disk_shader_cache && precompile_shaders && curr_disk_cache) {
+        curr_disk_cache->WaitLoadCachedPipelines(stop_loading, callback);
+        if (!stop_loading && pipelines_built_since_save.load(std::memory_order_relaxed) > 0) {
+            SaveDriverPipelineDiskCache();
+            pipelines_built_since_save.store(0, std::memory_order_relaxed);
+        }
+    }
     if (flag_set) {
-        QueueClearCacheLoadFlag(title_id);
+        if (!stop_loading && precompile_shaders) {
+            FileUtil::Delete(GetLoadFlagPath(title_id));
+        } else {
+            QueueClearCacheLoadFlag(title_id);
+        }
     }
 }
 
@@ -311,7 +345,7 @@ void PipelineCache::LoadDriverPipelineDiskCache(
 
 void PipelineCache::SaveDriverPipelineDiskCache() {
     // Save Vulkan pipeline cache
-    if (!Settings::values.use_disk_shader_cache || !driver_pipeline_cache) {
+    if (!Settings::values.use_disk_shader_cache || !driver_pipeline_cache || !EnsureDirectories()) {
         return;
     }
 
@@ -323,19 +357,78 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
     // different games
     const auto cache_file_path =
         fmt::format("{}{:016X}-{:X}{:X}.bin", cache_dir, program_id, vendor_id, device_id);
-
-    FileUtil::IOFile cache_file{cache_file_path, "wb"};
-    if (!cache_file.IsOpen()) {
-        LOG_ERROR(Render_Vulkan, "Unable to open pipeline cache for writing");
-        return;
-    }
+    const auto tmp_file_path = cache_file_path + ".tmp";
 
     const vk::Device device = instance.GetDevice();
     const auto cache_data = device.getPipelineCacheData(*driver_pipeline_cache);
-    if (cache_file.WriteBytes(cache_data.data(), cache_data.size()) != cache_data.size()) {
-        LOG_ERROR(Render_Vulkan, "Error during pipeline cache write");
+    {
+        FileUtil::IOFile cache_file{tmp_file_path, "wb"};
+        if (!cache_file.IsOpen()) {
+            LOG_ERROR(Render_Vulkan, "Unable to open pipeline cache for writing");
+            return;
+        }
+        if (cache_file.WriteBytes(cache_data.data(), cache_data.size()) != cache_data.size()) {
+            LOG_ERROR(Render_Vulkan, "Error during pipeline cache write");
+            cache_file.Close();
+            FileUtil::Delete(tmp_file_path);
+            return;
+        }
+        cache_file.Flush();
+    }
+    if (!FileUtil::Rename(tmp_file_path, cache_file_path)) {
+        LOG_ERROR(Render_Vulkan, "Error finalizing pipeline cache file");
+        FileUtil::Delete(tmp_file_path);
         return;
     }
+    last_driver_cache_save = std::chrono::steady_clock::now();
+}
+
+void PipelineCache::FlushDriverCacheIfDirty() {
+    if (!Settings::values.use_disk_shader_cache || !driver_pipeline_cache) {
+        return;
+    }
+    const u32 built = pipelines_built_since_save.load(std::memory_order_relaxed);
+    if (built == 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (built < 24 && (now - last_driver_cache_save) < std::chrono::seconds(15)) {
+        return;
+    }
+    if (!EnsureDirectories()) {
+        return;
+    }
+    pipelines_built_since_save.store(0, std::memory_order_relaxed);
+    last_driver_cache_save = now;
+
+    const auto cache_dir = GetPipelineCacheDir();
+    const u32 vendor_id = instance.GetVendorID();
+    const u32 device_id = instance.GetDeviceID();
+    const u64 program_id = GetProgramID();
+    const auto cache_file_path =
+        fmt::format("{}{:016X}-{:X}{:X}.bin", cache_dir, program_id, vendor_id, device_id);
+    const auto tmp_file_path = cache_file_path + ".tmp";
+
+    auto cache_data = instance.GetDevice().getPipelineCacheData(*driver_pipeline_cache);
+    cache_save_worker.QueueWork(
+        [cache_file_path, tmp_file_path, cache_data = std::move(cache_data)] {
+            {
+                FileUtil::IOFile cache_file{tmp_file_path, "wb"};
+                if (!cache_file.IsOpen()) {
+                    return;
+                }
+                if (cache_file.WriteBytes(cache_data.data(), cache_data.size()) !=
+                    cache_data.size()) {
+                    cache_file.Close();
+                    FileUtil::Delete(tmp_file_path);
+                    return;
+                }
+                cache_file.Flush();
+            }
+            if (!FileUtil::Rename(tmp_file_path, cache_file_path)) {
+                FileUtil::Delete(tmp_file_path);
+            }
+        });
 }
 
 void PipelineCache::LoadDiskCache(const std::atomic_bool& stop_loading,
@@ -675,7 +768,11 @@ bool PipelineCache::IsCacheValid(std::span<const u8> data) const {
 
 bool PipelineCache::EnsureDirectories() const {
     const auto create_dir = [](const std::string& dir) {
-        if (!FileUtil::CreateDir(dir)) {
+        if (dir.empty()) {
+            return false;
+        }
+        const std::string with_sep = (dir.back() == '/' || dir.back() == '\\') ? dir : (dir + DIR_SEP);
+        if (!FileUtil::CreateFullPath(with_sep) && !FileUtil::CreateDir(dir)) {
             LOG_ERROR(Render_Vulkan, "Failed to create directory={}", dir);
             return false;
         }
@@ -697,7 +794,7 @@ std::string PipelineCache::GetPipelineCacheDir() const {
 }
 
 std::string PipelineCache::GetTransferableDir() const {
-    return GetVulkanDir() + DIR_SEP + "transferable";
+    return GetVulkanDir() + "transferable";
 }
 
 } // namespace Vulkan

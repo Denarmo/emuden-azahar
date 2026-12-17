@@ -75,9 +75,11 @@ Shader::~Shader() {
 GraphicsPipeline::GraphicsPipeline(const Instance& instance_, RenderManager& renderpass_cache_,
                                    const PipelineInfo& info_, vk::PipelineCache pipeline_cache_,
                                    vk::PipelineLayout layout_, std::array<Shader*, 3> stages_,
-                                   Common::ThreadWorker* worker_)
+                                   Common::ThreadWorker* worker_,
+                                   std::atomic<u32>* built_counter_)
     : instance{instance_}, renderpass_cache{renderpass_cache_}, worker{worker_},
-      pipeline_layout{layout_}, pipeline_cache{pipeline_cache_}, info{info_}, stages{stages_} {}
+      pipeline_layout{layout_}, pipeline_cache{pipeline_cache_}, info{info_}, stages{stages_},
+      built_counter{built_counter_} {}
 
 GraphicsPipeline::~GraphicsPipeline() = default;
 
@@ -88,19 +90,17 @@ bool GraphicsPipeline::TryBuild(bool wait_built) {
         return wait_built;
     }
 
-    // If the shaders haven't been compiled yet, we cannot proceed.
+    // If the shaders haven't been compiled yet, check cache control only when ready.
     const bool shaders_pending = std::any_of(
         stages.begin(), stages.end(), [](Shader* shader) { return shader && !shader->IsDone(); });
-    if (!wait_built && shaders_pending) {
-        return false;
-    }
 
-    // Ask the driver if it can give us the pipeline quickly.
+    // Ask the driver if it can give us the pipeline quickly without compiling.
     if (!shaders_pending && instance.IsPipelineCreationCacheControlSupported() && Build(true)) {
         return true;
     }
 
-    // Fallback to (a)synchronous compilation
+    // Always queue async compilation immediately even when shaders are still compiling;
+    // Build() waits on the shader handles on the worker thread.
     worker->QueueWork([this] { Build(); });
     is_pending = true;
     return wait_built;
@@ -308,6 +308,9 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
     auto result = instance.GetDevice().createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
     if (result.result == vk::Result::eSuccess) {
         pipeline = std::move(result.value);
+        if (!fail_on_compile_required && built_counter) {
+            built_counter->fetch_add(1, std::memory_order_relaxed);
+        }
     } else if (result.result == vk::Result::eErrorPipelineCompileRequiredEXT) {
         return false;
     } else {

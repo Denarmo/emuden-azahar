@@ -282,6 +282,14 @@ bool SetVideoViews(const struct retro_video_views* views) {
     return environ_cb(RETRO_ENVIRONMENT_SET_VIDEO_VIEWS, const_cast<retro_video_views*>(views));
 }
 
+bool SetLoadingProgress(const struct retro_loading_progress* progress) {
+    if (!environ_cb) {
+        return false;
+    }
+    return environ_cb(RETRO_ENVIRONMENT_SET_LOADING_PROGRESS,
+                      const_cast<struct retro_loading_progress*>(progress));
+}
+
 }; // namespace LibRetro
 
 void retro_get_system_info(struct retro_system_info* info) {

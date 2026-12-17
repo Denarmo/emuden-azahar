@@ -102,8 +102,13 @@ public:
         accurate_mul = accurate_mul_;
     }
 
+    void SetPrecompileShaders(bool enabled) {
+        precompile_shaders = enabled;
+    }
+
 protected:
     bool accurate_mul = false;
+    bool precompile_shaders = true;
 
     // Rasterizer gets destroyed on reboot, so make the callback
     // static until a better solution is found.
