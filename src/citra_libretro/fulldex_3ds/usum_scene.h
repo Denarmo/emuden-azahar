@@ -155,9 +155,9 @@ inline int IconTry(const Bottom& b, int slot, float ratio, int bx[4])
 {
     const float cx = INFO_AT[slot][0], cy = INFO_AT[slot][1];
     const int x0 = (int)cx - 2, y0 = (int)cy - 2;
-    static float l[ICON_H][ICON_W];
-    static bool disc[ICON_H][ICON_W], dark[ICON_H][ICON_W], wall[ICON_H][ICON_W], reach[ICON_H][ICON_W], m[ICON_H][ICON_W];
-    static int lab[ICON_H][ICON_W];
+    thread_local float l[ICON_H][ICON_W];
+    thread_local bool disc[ICON_H][ICON_W], dark[ICON_H][ICON_W], wall[ICON_H][ICON_W], reach[ICON_H][ICON_W], m[ICON_H][ICON_W];
+    thread_local int lab[ICON_H][ICON_W];
     for (int y = 0; y < ICON_H; y++)
         for (int x = 0; x < ICON_W; x++)
         {

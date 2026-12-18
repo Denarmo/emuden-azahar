@@ -107,6 +107,18 @@ public:
     void RequestScreenshot(void* data, std::function<void(bool)> callback,
                            const Layout::FramebufferLayout& layout);
 
+    /// Reads the bottom 3DS screen as 320x240 landscape RGB8 (for FullDex USUM scene detection).
+    /// Returns false when the active backend does not expose a synchronous readback.
+    virtual bool ReadBottomScreen320x240(std::vector<u8>& out_rgb) {
+        (void)out_rgb;
+        return false;
+    }
+
+    /// Saves the most recently read 320x240 bottom screen snapshot for FullDex back-button drawing.
+    virtual void SaveBottomScreenSnapshot(const std::vector<u8>& rgb) {
+        (void)rgb;
+    }
+
 protected:
     /// Waits until the GPU is at most one game frame behind the emulation.
     /// Called on VBlanks where the guest application submits a frame.

@@ -44,6 +44,9 @@ public:
     /// Updates a cheat at the specified index in the cheats list.
     void UpdateCheat(std::size_t index, std::shared_ptr<CheatBase>&& new_cheat);
 
+    /// Removes all cheats from the cheat engine.
+    void ClearCheats();
+
     /// Loads the cheat file from disk for the specified title id.
     void LoadCheatFile(u64 title_id);
 

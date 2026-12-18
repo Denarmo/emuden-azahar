@@ -746,6 +746,84 @@ void RendererOpenGL::DrawScreens(const Layout::FramebufferLayout& layout, bool f
     ResetSecondLayerOpacity();
 }
 
+bool RendererOpenGL::ReadBottomScreen320x240(std::vector<u8>& out_rgb) {
+    const auto& bot = screen_infos[2];
+    if (bot.display_texture == 0 || shader.handle == 0) {
+        return false;
+    }
+    if (!fulldex_readback_ready) {
+        fulldex_readback_ready = true;
+        fulldex_readback_tex.Create();
+        fulldex_readback_fbo.Create();
+        state.texture_units[0].texture_2d = fulldex_readback_tex.handle;
+        state.Apply();
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 320, 240, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        state.draw.draw_framebuffer = fulldex_readback_fbo.handle;
+        state.Apply();
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               fulldex_readback_tex.handle, 0);
+    }
+
+    OpenGLState prev = OpenGLState::GetCurState();
+    state.draw.draw_framebuffer = fulldex_readback_fbo.handle;
+    state.draw.read_framebuffer = fulldex_readback_fbo.handle;
+    state.viewport.x = 0;
+    state.viewport.y = 0;
+    state.viewport.width = 320;
+    state.viewport.height = 240;
+    state.scissor.enabled = false;
+    state.blend.enabled = false;
+    state.draw.shader_program = shader.handle;
+    state.draw.vertex_array = vertex_array.handle;
+    state.draw.vertex_buffer = vertex_buffer.handle;
+    state.Apply();
+
+    const auto ortho = MakeOrthographicMatrix(320.0f, 240.0f, true);
+    glUniformMatrix3x2fv(uniform_modelview_matrix, 1, GL_FALSE, ortho.data());
+    DrawSingleScreen(bot, 0.0f, 0.0f, 320.0f, 240.0f, Layout::DisplayOrientation::Landscape);
+
+    std::vector<u8> rgba(320u * 240u * 4u);
+    glReadPixels(0, 0, 320, 240, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    out_rgb.resize(320u * 240u * 3u);
+    for (std::size_t i = 0; i < 320u * 240u; ++i) {
+        out_rgb[i * 3 + 0] = rgba[i * 4 + 0];
+        out_rgb[i * 3 + 1] = rgba[i * 4 + 1];
+        out_rgb[i * 3 + 2] = rgba[i * 4 + 2];
+    }
+    prev.Apply();
+    state = prev;
+    return true;
+}
+
+void RendererOpenGL::SaveBottomScreenSnapshot(const std::vector<u8>& rgb) {
+    if (rgb.size() < 320u * 240u * 3u) {
+        return;
+    }
+    std::vector<u8> rgba(320u * 240u * 4u);
+    for (std::size_t i = 0; i < 320u * 240u; ++i) {
+        rgba[i * 4 + 0] = rgb[i * 3 + 0];
+        rgba[i * 4 + 1] = rgb[i * 3 + 1];
+        rgba[i * 4 + 2] = rgb[i * 3 + 2];
+        rgba[i * 4 + 3] = 255;
+    }
+    if (!fulldex_saved_bot_tex.handle) {
+        fulldex_saved_bot_tex.Create();
+    }
+    OpenGLState prev = OpenGLState::GetCurState();
+    state.texture_units[0].texture_2d = fulldex_saved_bot_tex.handle;
+    state.Apply();
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 320, 240, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    fulldex_saved_bot_ready = true;
+    prev.Apply();
+    state = prev;
+}
+
 void RendererOpenGL::DrawFullDexBattlePieces(const Layout::FramebufferLayout& layout,
                                              bool flipped) {
     if (layout.width == 0 || layout.height == 0) {
@@ -839,6 +917,17 @@ void RendererOpenGL::DrawFullDexBattlePieces(const Layout::FramebufferLayout& la
             ScreenRectVertex(x0, y1, 0.0f, h),
             ScreenRectVertex(x1, y1, w, h),
         }};
+        const bool use_saved = pc.saved && fulldex_saved_bot_ready && fulldex_saved_bot_tex.handle != 0;
+        if (use_saved) {
+            state.texture_units[0].texture_2d = fulldex_saved_bot_tex.handle;
+            state.Apply();
+            glUniform4f(fulldex_u_bot_tc, 0.0f, 0.0f, 1.0f, 1.0f);
+        } else {
+            state.texture_units[0].texture_2d = bot.display_texture;
+            state.Apply();
+            glUniform4f(fulldex_u_bot_tc, bot.display_texcoords.left, bot.display_texcoords.top,
+                        bot.display_texcoords.right, bot.display_texcoords.bottom);
+        }
         glUniform4fv(fulldex_u_p4, 20, pc.p.data());
         glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices.data());
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);

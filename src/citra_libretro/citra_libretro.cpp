@@ -54,6 +54,8 @@
 #include "common/logging/filter.h"
 #include "common/settings.h"
 #include "common/string_util.h"
+#include "core/cheats/cheats.h"
+#include "core/cheats/gateway_cheat.h"
 #include "core/core.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/image_interface.h"
@@ -1038,6 +1040,71 @@ size_t retro_get_memory_size(unsigned id) {
     return 0;
 }
 
-void retro_cheat_reset() {}
+struct LibRetroCheatEntry {
+    bool enabled = false;
+    std::string code;
+};
 
-void retro_cheat_set(unsigned index, bool enabled, const char* code) {}
+static std::vector<LibRetroCheatEntry> g_libretro_cheats;
+
+static std::string NormalizeGatewayCode(const char* raw) {
+    if (!raw) {
+        return {};
+    }
+    std::string out;
+    std::string line;
+    const auto flush = [&] {
+        // Trim whitespace; convert '+'-joined tokens to separate lines.
+        std::size_t start = line.find_first_not_of(" \t\r");
+        std::size_t end = line.find_last_not_of(" \t\r");
+        if (start != std::string::npos && end != std::string::npos) {
+            if (!out.empty()) {
+                out.push_back('\n');
+            }
+            out.append(line.substr(start, end - start + 1));
+        }
+        line.clear();
+    };
+    for (const char* p = raw; *p; ++p) {
+        if (*p == '\n' || *p == '+') {
+            flush();
+        } else if (*p != '\r') {
+            line.push_back(*p);
+        }
+    }
+    flush();
+    return out;
+}
+
+static void SyncLibRetroCheats() {
+    auto& system = Core::System::GetInstance();
+    if (!system.IsPoweredOn()) {
+        return;
+    }
+    auto& engine = system.CheatEngine();
+    engine.ClearCheats();
+    for (std::size_t i = 0; i < g_libretro_cheats.size(); ++i) {
+        const auto& entry = g_libretro_cheats[i];
+        if (!entry.enabled || entry.code.empty()) {
+            continue;
+        }
+        auto cheat = std::make_shared<Cheats::GatewayCheat>(
+            fmt::format("Cheat {}", i + 1), entry.code, "");
+        cheat->SetEnabled(true);
+        engine.AddCheat(std::move(cheat));
+    }
+}
+
+void retro_cheat_reset() {
+    g_libretro_cheats.clear();
+    SyncLibRetroCheats();
+}
+
+void retro_cheat_set(unsigned index, bool enabled, const char* code) {
+    if (index >= g_libretro_cheats.size()) {
+        g_libretro_cheats.resize(index + 1);
+    }
+    g_libretro_cheats[index].enabled = enabled;
+    g_libretro_cheats[index].code = NormalizeGatewayCode(code);
+    SyncLibRetroCheats();
+}

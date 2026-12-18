@@ -573,6 +573,23 @@ void EmuWindow_LibRetro::TickFulldexSingleLayout(u32 last_frame_draw_calls) {
     if (fulldex_battle.game == Battle::G_ORAS || fulldex_battle.game == Battle::G_XY) {
         const Battle::Frame fr{now, seen_last, seen_times, bcount, a_edge || touch_edge, b_edge};
         fulldex_battle.Update(fr);
+    } else if (fulldex_battle.game == Battle::G_USUM) {
+        const Battle::Frame fr{now, seen_last, seen_times, bcount, a_edge || touch_edge, b_edge};
+        fulldex_battle.Update(fr);
+        if (fulldex_battle.sceneOn) {
+            std::vector<u8> bot_rgb;
+            bool save_snapshot = false;
+            auto& core_sys = Core::System::GetInstance();
+            auto& renderer = core_sys.GPU().Renderer();
+            if (renderer.ReadBottomScreen320x240(bot_rgb)) {
+                fulldex_battle.SceneFrom(bot_rgb.data(), save_snapshot);
+                if (save_snapshot) {
+                    renderer.SaveBottomScreenSnapshot(bot_rgb);
+                }
+            } else {
+                fulldex_battle.SceneFrom(nullptr, save_snapshot);
+            }
+        }
     }
 
     if (in_battle) {
@@ -598,11 +615,13 @@ void EmuWindow_LibRetro::TickFulldexSingleLayout(u32 last_frame_draw_calls) {
     } else if (ovr == 2) {
         mode = FulldexDisplayMode::BottomOnly;
     } else if (in_battle) {
-        if (fulldex_battle.game == Battle::G_ORAS || fulldex_battle.game == Battle::G_XY) {
+        if (fulldex_battle.game == Battle::G_ORAS || fulldex_battle.game == Battle::G_XY ||
+            (fulldex_battle.game == Battle::G_USUM && fulldex_battle.sceneOn)) {
             if (fulldex_battle.show == Battle::BUTTONS) {
                 mode = FulldexDisplayMode::BattleButtons;
             } else if (fulldex_battle.show == Battle::HIDE ||
-                       (!fulldex_battle.menuSeen && bcount <= Battle::IDLE_TEXTURES)) {
+                       (fulldex_battle.game != Battle::G_USUM && !fulldex_battle.menuSeen &&
+                        bcount <= Battle::IDLE_TEXTURES)) {
                 mode = FulldexDisplayMode::TopFull;
             } else {
                 mode = FulldexDisplayMode::MenuSplit;

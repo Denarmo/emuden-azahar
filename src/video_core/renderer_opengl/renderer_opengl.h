@@ -53,6 +53,8 @@ public:
     void TryPresent(int timeout_ms, bool is_secondary) override;
     void PrepareVideoDumping() override;
     void CleanupVideoDumping() override;
+    bool ReadBottomScreen320x240(std::vector<u8>& out_rgb) override;
+    void SaveBottomScreenSnapshot(const std::vector<u8>& rgb) override;
 
 private:
     void InitOpenGLObjects();
@@ -119,6 +121,11 @@ private:
     OGLProgram fulldex_battle_shader;
     OGLVertexArray fulldex_battle_vao;
     OGLBuffer fulldex_battle_vbo;
+    OGLFramebuffer fulldex_readback_fbo;
+    OGLTexture fulldex_readback_tex;
+    OGLTexture fulldex_saved_bot_tex;
+    bool fulldex_readback_ready = false;
+    bool fulldex_saved_bot_ready = false;
     bool fulldex_battle_initialized = false;
     GLint fulldex_u_bot_tex = -1;
     GLint fulldex_u_bot_tc = -1;

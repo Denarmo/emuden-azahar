@@ -61,6 +61,11 @@ void CheatEngine::UpdateCheat(std::size_t index, std::shared_ptr<CheatBase>&& ne
     cheats_list[index] = std::move(new_cheat);
 }
 
+void CheatEngine::ClearCheats() {
+    std::unique_lock lock{cheats_list_mutex};
+    cheats_list.clear();
+}
+
 void CheatEngine::SaveCheatFile(u64 title_id) const {
     const std::string cheat_dir = FileUtil::GetUserPath(FileUtil::UserPath::CheatsDir);
     const std::string filepath = fmt::format("{}{:016X}.txt", cheat_dir, title_id);
